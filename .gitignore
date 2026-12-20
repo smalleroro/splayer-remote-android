@@ -3,8 +3,15 @@
 build/
 app/build/
 
-# 本机配置（含 SDK 路径，每台机器不同）
+# 本机配置：含 SDK 路径，每台机器不同
 local.properties
+
+# 签名材料：密钥文件与口令，绝不入库。
+# 之前它们放在项目根目录且 .gitignore 只写在 _open-source 里，
+# android-app 这边一旦建仓就会把密钥一起提交。
+keystore.properties
+*.keystore
+*.jks
 
 # IDE
 .idea/
@@ -13,11 +20,6 @@ local.properties
 .settings/
 .classpath
 .project
-
-# 签名文件
-*.jks
-*.keystore
-keystore.properties
 
 # OS
 Thumbs.db

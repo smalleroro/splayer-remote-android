@@ -134,4 +134,28 @@ class HttpSPlayerApiTest {
         assertEquals("http://1.2.3.4:14558", SPlayerApi.normalizeBaseUrl("http://1.2.3.4:14558/"))
         assertEquals(SPlayerApi.DEFAULT_BASE_URL, SPlayerApi.normalizeBaseUrl("   "))
     }
+
+    @Test
+    fun `toggle like posts to toggle-like endpoint`() = runTest {
+        server.enqueue(MockResponse().setBody("""{"ok":true}"""))
+
+        val result = api().toggleLike()
+
+        val request = server.takeRequest()
+        assertEquals("POST", request.method)
+        assertEquals("/api/toggle-like", request.path)
+        assertTrue(result.ok)
+    }
+
+    @Test
+    fun `now playing parses liked flag`() = runTest {
+        server.enqueue(
+            MockResponse().setBody(
+                """{"track":{"id":"1","title":"t"},"position":0,"playing":false,"state":"paused",
+                   "speed":1,"liked":true,"lyricAvailable":false,"lyricLineCount":0}"""
+            )
+        )
+
+        assertTrue(api().nowPlaying().liked)
+    }
 }

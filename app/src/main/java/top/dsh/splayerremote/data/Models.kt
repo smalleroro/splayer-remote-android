@@ -85,6 +85,8 @@ data class NowPlaying(
     val playing: Boolean = false,
     val state: String = "idle",
     val speed: Float = 1f,
+    /** 当前曲目是否已加入「喜欢」（1.2.2 起随 now-playing 返回） */
+    val liked: Boolean = false,
     @SerialName("lyricAvailable") val lyricAvailable: Boolean = false,
     @SerialName("lyricLineCount") val lyricLineCount: Int = 0,
 )

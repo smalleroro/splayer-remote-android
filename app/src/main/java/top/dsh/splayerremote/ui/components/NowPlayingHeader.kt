@@ -12,6 +12,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -40,6 +41,9 @@ import top.dsh.splayerremote.ui.VectorIcon
 fun NowPlayingHeader(
     track: Track?,
     coverSize: CoverSize,
+    liked: Boolean = false,
+    likeEnabled: Boolean = false,
+    onToggleLike: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     Row(
@@ -95,6 +99,25 @@ fun NowPlayingHeader(
                     }
                 }
             }
+        }
+
+        Spacer(Modifier.width(4.dp))
+
+        IconButton(
+            onClick = onToggleLike,
+            enabled = likeEnabled && track != null,
+            modifier = Modifier.size(40.dp),
+        ) {
+            VectorIcon(
+                icon = if (liked) Glyph.HeartFilled else Glyph.Heart,
+                size = 22.dp,
+                tint = when {
+                    !likeEnabled || track == null -> MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.3f)
+                    liked -> MaterialTheme.colorScheme.primary
+                    else -> MaterialTheme.colorScheme.onSurfaceVariant
+                },
+                contentDescription = if (liked) "取消喜欢" else "喜欢",
+            )
         }
     }
 }

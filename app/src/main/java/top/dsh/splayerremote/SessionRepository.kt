@@ -59,6 +59,8 @@ data class SessionState(
     val speed: Float = 1f,
     /** 本地音量（拖动时是用户拖到的值，不是服务端回读的旧值） */
     val volume: Float = 1f,
+    /** 当前曲目是否已喜欢（来自 /api/now-playing 的 liked） */
+    val liked: Boolean = false,
     val lyrics: List<LyricLine> = emptyList(),
     val lyricsTrackId: String? = null,
     val queue: QueueState = QueueState(),
@@ -239,6 +241,7 @@ class SessionRepository(
                 serverInfo = null,
                 track = null,
                 status = null,
+                liked = false,
                 lyrics = emptyList(),
                 lyricsTrackId = null,
                 queue = QueueState(),
@@ -365,6 +368,7 @@ class SessionRepository(
                     status = Sample(status, fetchedAt),
                     speed = now.speed.takeIf { it > 0f } ?: 1f,
                     volume = volume,
+                    liked = now.liked,
                     lyrics = lyrics,
                     lyricsTrackId = trackId,
                 )
@@ -433,6 +437,9 @@ class SessionRepository(
     fun prev() = command { it.prev() }
 
     fun stopPlayback() = command { it.stop() }
+
+    /** 喜欢/取消喜欢当前曲目；成功后 command 会立刻回读，liked 随之更新 */
+    fun toggleLike() = command { it.toggleLike() }
 
     fun seekTo(positionMs: Long) = command { it.seek(positionMs) }
 

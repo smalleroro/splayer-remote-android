@@ -37,6 +37,7 @@ interface SPlayerApi {
     suspend fun prev(): OkResponse
     suspend fun seek(positionMs: Long): OkResponse
     suspend fun setVolume(volume: Float): OkResponse
+    suspend fun toggleLike(): OkResponse
 
     /** 播放/暂停切换：查当前状态后决定发哪条指令 */
     suspend fun togglePlayPause(): OkResponse
@@ -74,7 +75,7 @@ class SPlayerHttpException(val code: Int, message: String) : IOException(message
 class SPlayerBusinessException(message: String) : IOException(message)
 
 /**
- * 真实实现：走 OkHttp 调 SPlayer 的 13 个公开端点。
+ * 真实实现：走 OkHttp 调 SPlayer 的 14 个公开端点。
  *
  * 只封装官方文档里写明的接口，不做推测性调用。
  */
@@ -165,6 +166,10 @@ class HttpSPlayerApi(
         buildJsonObject { put("volume", JsonPrimitive(volume.coerceIn(0f, 1f))) },
         OkResponse.serializer(),
     )
+
+    /** 切换当前曲目的喜欢状态；返回体只有 { ok: true }，新状态要回读 now-playing.liked */
+    override suspend fun toggleLike(): OkResponse =
+        post("/api/toggle-like", null, OkResponse.serializer())
 
     override suspend fun togglePlayPause(): OkResponse {
         val current = status()

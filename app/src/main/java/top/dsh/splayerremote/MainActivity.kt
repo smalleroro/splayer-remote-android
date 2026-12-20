@@ -102,6 +102,7 @@ class MainActivity : ComponentActivity() {
                             onNext = { session.next() },
                             onPrev = { session.prev() },
                             onStop = { session.stopPlayback() },
+                            onToggleLike = { session.toggleLike() },
                             onVolumeChange = { session.setVolume(it) },
                             onSeek = { session.seekTo(it) },
                             onLoadQueueIndex = { session.ensureQueueLoaded(it) },

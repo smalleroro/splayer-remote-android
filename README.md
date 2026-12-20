@@ -11,6 +11,7 @@ Kotlin + Jetpack Compose 编写，通过 SPlayer 内置的外部 HTTP API 通信
 
 **播放控制**
 - 播放 / 暂停 / 上一首 / 下一首 / 停止
+- 喜欢 / 取消喜欢当前曲目（卡片右侧心形按钮；需 SPlayer-Next **1.2.2+**，走 `POST /api/toggle-like`）
 - 进度条拖动跳转，6 种外观可选（流动波浪 / M3 / 经典 / 细线 / 分段 / 波形），设置页带实时预览
 - 音量滑杆
 
@@ -55,7 +56,16 @@ Kotlin + Jetpack Compose 编写，通过 SPlayer 内置的外部 HTTP API 通信
 
 ## 下载
 
-[最新发行版](https://github.com/smalleroro/splayer-remote-android/releases/latest) / [v1.1.1 APK](https://github.com/smalleroro/splayer-remote-android/releases/download/v1.1.1/splayer-remote-1.1.1.apk)
+[最新发行版](https://github.com/smalleroro/splayer-remote-android/releases/latest) / [v1.1.3 APK](https://github.com/smalleroro/splayer-remote-android/releases/download/v1.1.3/splayer-remote-1.1.3.apk)
+
+### 更新日志
+
+| 版本 | 内容 |
+|---|---|
+| v1.1.3 | 「喜欢 / 取消喜欢」按钮，适配 SPlayer-Next 1.2.2 新增的 `POST /api/toggle-like` 与 `liked` 字段 |
+| v1.1.1 | 进度条样式可自定义（6 种，默认流动波浪） |
+| v1.1.0 | 单会话/单轮询架构、播放队列分页、主题与设置、通知控制 |
+| v1.0.0 | 首个版本 |
 
 ## 使用
 
@@ -135,7 +145,7 @@ app/build/outputs/apk/debug/app-debug.apk
 ./gradlew testDebugUnitTest
 ```
 
-36 项 JVM 单测，不需要模拟器：
+38 项 JVM 单测，不需要模拟器：
 
 | 组 | 覆盖 |
 |---|---|
@@ -151,6 +161,7 @@ CI（`.github/workflows/android.yml`）在每次 push 与 PR 上跑单测 + 构�
 
 - **不能点队列切歌**。SPlayer 的外部 HTTP API 没有「跳到队列第 N 首」这个接口，只有 `next` / `prev`。
 - **不能改循环 / 随机模式**。这两个能力只存在于插件 API 和 MCP，未在外部 API 暴露。
+- **「喜欢」需要 SPlayer-Next 1.2.2+**。旧版没有 `/api/toggle-like`，心形按钮会提示失败；升级播放器即可。
 - **音质标签是「音源标称」而非「当前播放音质」**。SPlayer 的 `track.quality` 来自元数据，切换播放音质后它不会变化；真实解码参数只在 Electron 内部 IPC（`player:getStreamInfo`）里，外部 API 未暴露。
 - **歌词取决于歌词源**。格式为 LRC 的歌没有字级时间，做不了真逐字；网易云偶发 `incorrect header check` 也会导致没歌词。
 

@@ -60,6 +60,7 @@ fun RemoteScreen(
     onNext: () -> Unit,
     onPrev: () -> Unit,
     onStop: () -> Unit,
+    onToggleLike: () -> Unit,
     onVolumeChange: (Float) -> Unit,
     onSeek: (Long) -> Unit,
     onLoadQueueIndex: (Int) -> Unit,
@@ -122,7 +123,13 @@ fun RemoteScreen(
 
         Spacer(Modifier.height(12.dp))
 
-        NowPlayingHeader(track = state.track, coverSize = settings.coverSize)
+        NowPlayingHeader(
+            track = state.track,
+            coverSize = settings.coverSize,
+            liked = state.liked,
+            likeEnabled = state.connection == Connection.Connected,
+            onToggleLike = onToggleLike,
+        )
 
         Spacer(Modifier.height(14.dp))
 

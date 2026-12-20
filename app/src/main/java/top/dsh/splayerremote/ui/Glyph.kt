@@ -11,6 +11,7 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.semantics.contentDescription
@@ -53,7 +54,7 @@ fun VectorIcon(
     }
 }
 
-enum class Glyph { Play, Pause, Stop, Prev, Next, VolumeLow, VolumeHigh, Music, Link, AutoFind }
+enum class Glyph { Play, Pause, Stop, Prev, Next, VolumeLow, VolumeHigh, Music, Link, AutoFind, Heart, HeartFilled }
 
 private fun DrawScope.drawGlyph(icon: Glyph, tint: Color) {
     when (icon) {
@@ -67,6 +68,28 @@ private fun DrawScope.drawGlyph(icon: Glyph, tint: Color) {
         Glyph.Music -> drawMusic(tint)
         Glyph.Link -> drawLink(tint)
         Glyph.AutoFind -> drawAutoFind(tint)
+        Glyph.Heart -> drawHeart(tint, filled = false)
+        Glyph.HeartFilled -> drawHeart(tint, filled = true)
+    }
+}
+
+/** 喜欢：实心/空心两种状态用同一条心形路径，空心只描边 */
+private fun DrawScope.drawHeart(color: Color, filled: Boolean) {
+    val path = Path().apply {
+        moveTo(px(12f), px(21.35f))
+        lineTo(px(10.55f), px(20.03f))
+        cubicTo(px(5.4f), px(15.36f), px(2f), px(12.28f), px(2f), px(8.5f))
+        cubicTo(px(2f), px(5.42f), px(4.42f), px(3f), px(7.5f), px(3f))
+        cubicTo(px(9.24f), px(3f), px(10.91f), px(3.81f), px(12f), px(5.09f))
+        cubicTo(px(13.09f), px(3.81f), px(14.76f), px(3f), px(16.5f), px(3f))
+        cubicTo(px(19.58f), px(3f), px(22f), px(5.42f), px(22f), px(8.5f))
+        cubicTo(px(22f), px(12.28f), px(18.6f), px(15.36f), px(13.45f), px(20.03f))
+        close()
+    }
+    if (filled) {
+        drawPath(path, color)
+    } else {
+        drawPath(path, color, style = Stroke(width = px(1.8f), cap = StrokeCap.Round, join = StrokeJoin.Round))
     }
 }
 
