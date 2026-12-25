@@ -9,6 +9,8 @@ import kotlinx.coroutines.flow.asStateFlow
 /** 主题模式 */
 enum class ThemeMode { System, Dark, Light }
 
+enum class PlayerStyle { Material, Artwork, BlackGold }
+
 /** 歌词字号 */
 enum class LyricFontSize { Small, Medium, Large }
 
@@ -50,6 +52,7 @@ enum class ProgressStyle {
 data class AppSettings(
     // 连接
     val baseUrl: String = SPlayerApi.DEFAULT_BASE_URL,
+    val recentServers: List<String> = emptyList(),
     /** 轮询间隔毫秒；越小越跟手，越费电 */
     val pollIntervalMs: Long = 1_000L,
     /** 启动时自动尝试连接 */
@@ -59,6 +62,9 @@ data class AppSettings(
 
     // 外观
     val themeMode: ThemeMode = ThemeMode.System,
+    val playerStyle: PlayerStyle = PlayerStyle.Material,
+    /** 深色主题使用纯黑背景，适合 OLED 屏幕省电。 */
+    val oledBlack: Boolean = false,
     val coverSize: CoverSize = CoverSize.Medium,
     /** 进度条样式；默认流动波浪 */
     val progressStyle: ProgressStyle = ProgressStyle.Wavy,
@@ -79,6 +85,23 @@ data class AppSettings(
     val stopServiceOnExit: Boolean = false,
 )
 
+/** 会话可以在 JVM 测试中使用内存设置，不需要构造 Android Context。 */
+interface SettingsStore {
+    val settings: StateFlow<AppSettings>
+    val current: AppSettings get() = settings.value
+    fun update(transform: (AppSettings) -> AppSettings)
+
+    fun setBaseUrl(raw: String) {
+        val normalized = SPlayerApi.parseBaseUrl(raw) ?: return
+        update { it.copy(baseUrl = normalized) }
+    }
+
+    fun rememberConnected(url: String) {
+        if (current.recentServers.firstOrNull() == url) return
+        update { it.copy(recentServers = (listOf(url) + it.recentServers).distinct().take(5)) }
+    }
+}
+
 /**
  * 可观察的设置仓库。
  *
@@ -86,25 +109,28 @@ data class AppSettings(
  * 于是改完地址通知栏还连着旧机器；三个开关更是没有任何消费方。
  * 现在统一从这里读，改任何一个值都会推给订阅者（UI 与服务）。
  */
-class SettingsRepository(context: Context) {
+class SettingsRepository(context: Context) : SettingsStore {
 
     private val prefs: SharedPreferences =
         context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
     private val _settings = MutableStateFlow(load())
-    val settings: StateFlow<AppSettings> = _settings.asStateFlow()
-
-    val current: AppSettings get() = _settings.value
+    override val settings: StateFlow<AppSettings> = _settings.asStateFlow()
 
     private fun load(): AppSettings = AppSettings(
         baseUrl = SPlayerApi.normalizeBaseUrl(
             prefs.getString(KEY_BASE_URL, SPlayerApi.DEFAULT_BASE_URL) ?: SPlayerApi.DEFAULT_BASE_URL
         ),
+        recentServers = prefs.getString(KEY_RECENT, null).orEmpty().lineSequence()
+            .mapNotNull { SPlayerApi.parseBaseUrl(it) }.distinct().take(5).toList(),
         pollIntervalMs = prefs.getLong(KEY_POLL_INTERVAL, 1_000L),
         autoConnect = prefs.getBoolean(KEY_AUTO_CONNECT, true),
         autoDiscover = prefs.getBoolean(KEY_AUTO_DISCOVER, true),
         themeMode = prefs.getString(KEY_THEME, ThemeMode.System.name)
             ?.let { runCatching { ThemeMode.valueOf(it) }.getOrNull() } ?: ThemeMode.System,
+        playerStyle = PlayerStyle.entries.firstOrNull { it.name == prefs.getString(KEY_STYLE, null) }
+            ?: PlayerStyle.Material,
+        oledBlack = prefs.getBoolean(KEY_OLED_BLACK, false),
         coverSize = prefs.getString(KEY_COVER_SIZE, CoverSize.Medium.name)
             ?.let { runCatching { CoverSize.valueOf(it) }.getOrNull() } ?: CoverSize.Medium,
         progressStyle = prefs.getString(KEY_PROGRESS_STYLE, ProgressStyle.Wavy.name)
@@ -119,14 +145,18 @@ class SettingsRepository(context: Context) {
     )
 
     /** 批量更新：传一个修改函数，写盘并广播 */
-    fun update(transform: (AppSettings) -> AppSettings) {
+    override fun update(transform: (AppSettings) -> AppSettings) {
         val next = transform(_settings.value)
+        if (next == _settings.value) return
         prefs.edit()
             .putString(KEY_BASE_URL, next.baseUrl)
+            .putString(KEY_RECENT, next.recentServers.joinToString("\n"))
+            .putString(KEY_STYLE, next.playerStyle.name)
             .putLong(KEY_POLL_INTERVAL, next.pollIntervalMs)
             .putBoolean(KEY_AUTO_CONNECT, next.autoConnect)
             .putBoolean(KEY_AUTO_DISCOVER, next.autoDiscover)
             .putString(KEY_THEME, next.themeMode.name)
+            .putBoolean(KEY_OLED_BLACK, next.oledBlack)
             .putString(KEY_COVER_SIZE, next.coverSize.name)
             .putString(KEY_PROGRESS_STYLE, next.progressStyle.name)
             .putBoolean(KEY_SHOW_TRANSLATION, next.showTranslation)
@@ -140,21 +170,18 @@ class SettingsRepository(context: Context) {
         _settings.value = next
     }
 
-    /** 只改服务器地址，顺带规范化——所有写入路径都走这里 */
-    fun setBaseUrl(raw: String) {
-        val normalized = SPlayerApi.normalizeBaseUrl(raw)
-        update { it.copy(baseUrl = normalized) }
-    }
-
     companion object {
         const val PREFS_NAME = "splayer_remote"
 
         // base_url 这个键沿用旧版本的名字，避免升级后用户配置丢失
         private const val KEY_BASE_URL = "base_url"
+        private const val KEY_RECENT = "recent_servers"
+        private const val KEY_STYLE = "player_style"
         private const val KEY_POLL_INTERVAL = "poll_interval_ms"
         private const val KEY_AUTO_CONNECT = "auto_connect"
         private const val KEY_AUTO_DISCOVER = "auto_discover"
         private const val KEY_THEME = "theme_mode"
+        private const val KEY_OLED_BLACK = "oled_black"
         private const val KEY_COVER_SIZE = "cover_size"
         private const val KEY_PROGRESS_STYLE = "progress_style"
         private const val KEY_SHOW_TRANSLATION = "show_translation"

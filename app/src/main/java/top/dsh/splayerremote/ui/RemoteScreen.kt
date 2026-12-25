@@ -1,55 +1,37 @@
 package top.dsh.splayerremote.ui
 
+import androidx.activity.compose.BackHandler
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
-import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.navigationBarsPadding
-import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.statusBarsPadding
-import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.IconButton
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Text
-import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableLongStateOf
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.isSpecified
+import androidx.compose.ui.graphics.lerp
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.delay
 import top.dsh.splayerremote.Connection
 import top.dsh.splayerremote.SessionState
 import top.dsh.splayerremote.data.AppSettings
-import top.dsh.splayerremote.ui.components.LyricsPanel
-import top.dsh.splayerremote.ui.components.NowPlayingHeader
-import top.dsh.splayerremote.ui.components.ProgressRow
-import top.dsh.splayerremote.ui.components.QueueList
-import top.dsh.splayerremote.ui.components.TransportRow
-import top.dsh.splayerremote.ui.components.VolumeRow
+import top.dsh.splayerremote.data.PlayerStyle
+import top.dsh.splayerremote.ui.components.*
 
-/**
- * 主界面骨架。
- *
- * 这里只负责布局与状态分发，具体控件都在 ui/components 下。
- * 之前这个文件 857 行，同时装着歌词渲染、插值算法、时间格式化，
- * 任何改动都要在八百行里找位置。
- */
 @Composable
 fun RemoteScreen(
     state: SessionState,
@@ -64,267 +46,222 @@ fun RemoteScreen(
     onVolumeChange: (Float) -> Unit,
     onSeek: (Long) -> Unit,
     onLoadQueueIndex: (Int) -> Unit,
+    onSearchQueue: (String) -> Unit,
+    onRetryQueue: () -> Unit,
+    onRetryLyrics: () -> Unit,
+    onToggleTranslation: () -> Unit,
     onConsumeMessage: () -> Unit,
 ) {
-    var isSeeking by remember { mutableStateOf(false) }
-    var seekPreview by remember { mutableLongStateOf(0L) }
-    var showLyrics by remember { mutableStateOf(false) }
-
-    // 位置只在这里创建、不在这一层读取——
-    // 读一次就会让整个界面每帧重组。拖动状态直接交给它处理，
-    // 这样进度条与歌词看到的是同一个位置。
-    val positionState = rememberSmoothPosition(
-        status = state.status,
-        speed = state.speed,
-        isSeeking = isSeeking,
-        seekPreviewMs = seekPreview,
-    )
-
-    val hasLyrics = state.lyrics.isNotEmpty()
-    val message = state.message
-    LaunchedEffect(message) {
-        if (message != null) {
-            kotlinx.coroutines.delay(2_500)
-            onConsumeMessage()
-        }
+    var expanded by rememberSaveable { mutableStateOf(false) }
+    var showQueue by rememberSaveable(state.baseUrl) { mutableStateOf(false) }
+    BackHandler(expanded && !showQueue) { expanded = false }
+    val connected = state.connection == Connection.Connected
+    val playing = connected && state.status?.value?.isPlaying == true
+    val track = state.track
+    val songKey = remember(state.baseUrl, track) { Triple(state.baseUrl, track?.source, track?.id?.ifBlank { track.displayTitle }) }
+    // 同一首可能在队列里出现多次；切换条目时也要丢弃尚未松手的拖动。
+    val queueIndex = state.status?.value?.currentIndex
+    var preview by remember(songKey, queueIndex, connected) { mutableStateOf<Long?>(null) }
+    val seekTarget = preview ?: state.pendingSeekMs
+    val position = rememberSmoothPosition(state.status, state.speed, seekTarget != null, seekTarget ?: 0L)
+    val duration = state.status?.value?.duration?.takeIf { it > 0L } ?: track?.duration ?: 0L
+    val cover = track?.cover?.ifBlank { null } ?: track?.album?.cover
+    var tint by remember(cover) { mutableStateOf(Color.Unspecified) }
+    val colors = MaterialTheme.colorScheme
+    val ambient = settings.playerStyle == PlayerStyle.Artwork && colors.background != Color.Black
+    val top by animateColorAsState(if (ambient) lerp(colors.background,
+        if (tint.isSpecified) tint else colors.primary, .28f) else colors.background, label = "封面氛围")
+    LaunchedEffect(state.message) {
+        if (state.message != null) { delay(3000); onConsumeMessage() }
     }
 
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(
-                Brush.verticalGradient(
-                    listOf(
-                        MaterialTheme.colorScheme.surface,
-                        MaterialTheme.colorScheme.background,
-                    )
-                )
-            )
-            .statusBarsPadding()
-            .navigationBarsPadding()
-            .padding(horizontal = 20.dp),
-    ) {
-        Spacer(Modifier.height(8.dp))
-
-        ConnectionBar(
-            state = state,
-            onReconnect = onReconnect,
-            onSettingsClick = onOpenSettings,
-        )
-
-        if (message != null) {
-            Text(
-                text = message,
-                style = MaterialTheme.typography.labelMedium,
-                color = MaterialTheme.colorScheme.primary,
-                modifier = Modifier.padding(top = 6.dp),
-            )
-        }
-
-        Spacer(Modifier.height(12.dp))
-
-        NowPlayingHeader(
-            track = state.track,
-            coverSize = settings.coverSize,
-            liked = state.liked,
-            likeEnabled = state.connection == Connection.Connected,
-            onToggleLike = onToggleLike,
-        )
-
-        Spacer(Modifier.height(14.dp))
-
-        // 拖动时由 rememberSmoothPosition 内部切到预览值，这里不再另存一份
-        ProgressRow(
-            durationMs = state.status?.value?.duration ?: 0L,
-            positionState = positionState,
-            style = settings.progressStyle,
-            isPlaying = state.status?.value?.isPlaying == true,
-            // 同一首歌波形固定：用「标题+歌手」喂种子，换歌才换形
-            seed = (state.track?.id ?: "").hashCode(),
-            onSeekStart = {
-                isSeeking = true
-                seekPreview = positionState.value
-            },
-            onSeekChange = { seekPreview = it },
-            onSeekCommit = {
-                isSeeking = false
-                onSeek(seekPreview)
-            },
-        )
-
-        Spacer(Modifier.height(2.dp))
-
-        TransportRow(
-            isPlaying = state.status?.value?.isPlaying == true,
-            enabled = state.connection == Connection.Connected,
-            onToggle = onTogglePlayPause,
-            onPrev = onPrev,
-            onNext = onNext,
-            onStop = onStop,
-        )
-
-        Spacer(Modifier.height(2.dp))
-
-        VolumeRow(
-            volume = state.volume,
-            enabled = state.connection == Connection.Connected,
-            style = settings.progressStyle,
-            onChange = onVolumeChange,
-        )
-
-        Spacer(Modifier.height(12.dp))
-
-        PanelHeader(
-            showLyrics = showLyrics,
-            lyricCount = state.lyrics.size,
-            queueTotal = state.queue.total,
-            onToggle = { showLyrics = !showLyrics },
-        )
-
-        Spacer(Modifier.height(4.dp))
-
-        if (showLyrics) {
-            if (hasLyrics) {
-                LyricsPanel(
-                    lyrics = state.lyrics,
-                    positionState = positionState,
-                    settings = settings,
-                    modifier = Modifier.weight(1f),
-                )
+    BoxWithConstraints(Modifier.fillMaxSize().background(Brush.verticalGradient(listOf(top, colors.background)))
+        .safeDrawingPadding().padding(horizontal = 16.dp), contentAlignment = Alignment.TopCenter) {
+        val wide = maxWidth >= 580.dp && !expanded
+        val controlsFit = !expanded || maxHeight >= 440.dp
+        val short = maxHeight < 555.dp || LocalDensity.current.fontScale > 1.45f && maxHeight < 680.dp
+        val header: @Composable () -> Unit = {
+            ConnectionBar(state, settings, onReconnect, onOpenSettings)
+            if (connected || track != null) {
+                NowPlayingHeader(track, settings.coverSize, state.liked, connected, onToggleLike,
+                    compact = short || maxHeight < 660.dp,
+                    onArtworkColor = if (ambient) ({ tint = it }) else null,
+                    modifier = Modifier.padding(top = 6.dp, bottom = 4.dp))
             } else {
-                // 没歌词时也要给个明确交代，而不是让按钮消失、让人以为坏了
-                Text(
-                    text = "这首还没有歌词，换歌后会自动重试",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.padding(vertical = 16.dp),
-                )
-                Spacer(Modifier.weight(1f))
+                ConnectionHelp(state, settings, onOpenSettings, onReconnect)
             }
-        } else if (state.queue.total == 0) {
-            Text(
-                text = if (state.connection == Connection.Connected) "队列为空" else "尚未连接",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.padding(vertical = 12.dp),
-            )
-            Spacer(Modifier.weight(1f))
-        } else {
-            QueueList(
-                queue = state.queue,
-                onLoadIndex = onLoadQueueIndex,
-                modifier = Modifier.weight(1f),
-            )
         }
+        val controls: @Composable () -> Unit = {
+            Column(Modifier.fillMaxWidth().padding(bottom = 4.dp)) {
+                key(songKey, queueIndex) {
+                    ProgressRow(
+                        durationMs = if (connected) duration else 0, positionState = position,
+                        style = settings.progressStyle, isPlaying = playing, seed = songKey.hashCode(),
+                        onSeekStart = { preview = position.value }, onSeekChange = { preview = it },
+                        onSeekCommit = { preview?.let(onSeek); preview = null }, onSeekCancel = { preview = null },
+                        modifier = Modifier.padding(horizontal = 8.dp),
+                    )
+                }
+                TransportRow(playing, connected, onTogglePlayPause, onPrev, onNext, onStop, onQueue = { showQueue = true })
+                if (!expanded) key(state.baseUrl) {
+                    VolumeRow(state.volume, connected, settings.progressStyle, onVolumeChange,
+                        Modifier.padding(horizontal = 4.dp))
+                }
+            }
+        }
+        val lyrics: @Composable (Modifier) -> Unit = { modifier ->
+            Column(modifier) {
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    Text(if (expanded) track?.title.orEmpty().ifBlank { "歌词" } else "歌词",
+                        Modifier.weight(1f), style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    FilterChip(selected = settings.showTranslation, onClick = onToggleTranslation,
+                        label = { Text("翻译") }, shape = CircleShape)
+                    TextButton(onClick = { expanded = !expanded }) { Text(if (expanded) "收起" else "全屏") }
+                }
+                if (state.lyrics.isEmpty()) {
+                    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                        Column(horizontalAlignment = Alignment.CenterHorizontally,
+                            modifier = Modifier.verticalScroll(rememberScrollState())) {
+                            val text = when {
+                                !connected -> "连接后同步歌词"
+                                track == null -> "播放歌曲后，这里会显示歌词"
+                                state.lyricsLoading -> "正在同步歌词…"
+                                else -> "暂时没有歌词，换歌后会自动重试"
+                            }
+                            Text(text, style = MaterialTheme.typography.bodyMedium, color = colors.onSurfaceVariant)
+                            if (connected && track != null && !state.lyricsLoading) {
+                                TextButton(onClick = onRetryLyrics) { Text("重新加载") }
+                            }
+                        }
+                    }
+                } else key(songKey) {
+                    LyricsPanel(state.lyrics, position, settings, Modifier.weight(1f).fillMaxWidth(),
+                        expanded = expanded, wordTimed = state.wordTimed,
+                        onSeek = if (connected) ({ ms -> onSeek(ms.coerceIn(0, duration.takeIf { it > 0 } ?: Long.MAX_VALUE)) }) else null)
+                }
+            }
+        }
+        when {
+            wide -> Row(Modifier.widthIn(max = 1100.dp).fillMaxSize(), horizontalArrangement = Arrangement.spacedBy(26.dp)) {
+                Column(Modifier.weight(1f).fillMaxHeight().verticalScroll(rememberScrollState())) {
+                    header()
+                    controls()
+                }
+                lyrics(Modifier.weight(1f).fillMaxHeight())
+            }
+            short && !expanded -> Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
+                header()
+                controls()
+                lyrics(Modifier.fillMaxWidth().height(270.dp))
+            }
+            else -> Column(Modifier.widthIn(max = 620.dp).fillMaxSize()) {
+                if (!expanded) header()
+                lyrics(Modifier.weight(1f).fillMaxWidth())
+                if (controlsFit) controls()
+            }
+        }
+        state.message?.let { message ->
+            Snackbar(Modifier.align(Alignment.BottomCenter).padding(bottom = 8.dp),
+                dismissAction = { IconButton(onClick = onConsumeMessage) { Icon(Icons.Default.Close, "关闭提示") } }) {
+                Text(message, maxLines = 3, overflow = TextOverflow.Ellipsis)
+            }
+        }
+    }
+    if (showQueue) {
+        QueueSheet(state, onLoadQueueIndex, onSearchQueue, onRetryQueue, onReconnect) { showQueue = false }
     }
 }
 
 @Composable
-private fun ConnectionBar(
-    state: SessionState,
-    onReconnect: () -> Unit,
-    onSettingsClick: () -> Unit,
-) {
-    val (dotColor, label) = when (state.connection) {
-        Connection.Connected -> androidx.compose.ui.graphics.Color(0xFF4ADE80) to "已连接"
-        Connection.Connecting -> androidx.compose.ui.graphics.Color(0xFFFBBF24) to "连接中"
-        Connection.Failed -> androidx.compose.ui.graphics.Color(0xFFF87171) to "未连接"
-        Connection.Unknown -> androidx.compose.ui.graphics.Color.Gray to "未知"
+private fun ConnectionBar(state: SessionState, settings: AppSettings, onReconnect: () -> Unit, onSettings: () -> Unit) {
+    val colors = MaterialTheme.colorScheme
+    val online = state.connection == Connection.Connected
+    val title = when {
+        online -> listOfNotNull(state.serverInfo?.name, state.latencyMs?.let { "$it ms" }).joinToString("  ·  ")
+        state.discovering -> "正在查找设备…"
+        state.discovered.size > 1 -> "发现 ${state.discovered.size} 台，点此选择"
+        state.connection == Connection.Unknown -> "尚未连接"
+        state.connection == Connection.Failed -> "连接中断 · 正在重连"
+        else -> "正在连接…"
     }
-
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Box(
-            modifier = Modifier
-                .size(8.dp)
-                .clip(CircleShape)
-                .background(dotColor),
-        )
-        Spacer(Modifier.width(8.dp))
-        Column(modifier = Modifier.weight(1f)) {
-            Text(
-                text = label,
-                style = MaterialTheme.typography.labelMedium,
-                fontWeight = FontWeight.Medium,
-                color = MaterialTheme.colorScheme.onSurface,
-            )
-            Text(
-                text = buildString {
-                    append(state.baseUrl.removePrefix("http://"))
-                    state.serverInfo?.version?.let { append(" · $it") }
-                },
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
+    val last = settings.recentServers.firstOrNull()
+    val subtitle = if (state.connection == Connection.Failed && last != null) "上次成功：${last.removePrefix("http://")}" else
+        listOfNotNull(state.baseUrl.removePrefix("http://"), state.serverInfo?.version?.takeIf { online && it.isNotBlank() }).joinToString(" · ")
+    Row(Modifier.fillMaxWidth().padding(vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+        Surface(onClick = onSettings, modifier = Modifier.weight(1f), shape = RoundedCornerShape(16.dp), color = Color.Transparent) {
+            Row(Modifier.heightIn(min = 48.dp).padding(horizontal = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+                Box(Modifier.size(9.dp).background(if (online) colors.primary else colors.error, CircleShape))
+                Spacer(Modifier.width(10.dp))
+                Column {
+                    Text(title, style = MaterialTheme.typography.labelLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Text(subtitle, style = MaterialTheme.typography.labelSmall, maxLines = 1,
+                        color = colors.onSurfaceVariant, overflow = TextOverflow.Ellipsis)
+                }
+            }
         }
-        if (state.discovering) {
-            Text(
-                text = "扫描中…",
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.primary,
-            )
-            Spacer(Modifier.width(6.dp))
-        }
-        IconButton(onClick = onReconnect, modifier = Modifier.size(40.dp)) {
-            VectorIcon(icon = Glyph.Link, size = 18.dp, tint = MaterialTheme.colorScheme.onSurfaceVariant)
-        }
-        IconButton(onClick = onSettingsClick, modifier = Modifier.size(40.dp)) {
-            VectorIcon(icon = Glyph.AutoFind, size = 18.dp, tint = MaterialTheme.colorScheme.onSurfaceVariant)
-        }
-    }
-
-    state.error?.let {
-        Text(
-            text = it,
-            style = MaterialTheme.typography.labelSmall,
-            color = MaterialTheme.colorScheme.error,
-            maxLines = 2,
-            overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.padding(top = 4.dp),
-        )
+        IconButton(onClick = onReconnect) { Icon(Icons.Default.Refresh, "重新连接") }
+        IconButton(onClick = onSettings) { Icon(Icons.Default.Settings, "设置") }
     }
 }
 
 @Composable
-private fun PanelHeader(
-    showLyrics: Boolean,
-    lyricCount: Int,
-    queueTotal: Int,
-    onToggle: () -> Unit,
+private fun ConnectionHelp(state: SessionState, settings: AppSettings, onSettings: () -> Unit, onReconnect: () -> Unit) {
+    val choose = state.discovered.isNotEmpty()
+    val manual = state.connection == Connection.Unknown
+    Surface(shape = RoundedCornerShape(24.dp), color = MaterialTheme.colorScheme.surfaceContainer) {
+        Column(Modifier.fillMaxWidth().padding(16.dp)) {
+            Text(when {
+                choose -> "选择要控制的电脑"
+                manual -> "连接 SPlayer"
+                state.connection == Connection.Failed -> "暂时连不上电脑"
+                else -> "正在同步播放器"
+            }, style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
+            Spacer(Modifier.height(6.dp))
+            Text(state.error ?: "请确保手机和电脑在同一局域网，再检查连接地址。",
+                style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 2, overflow = TextOverflow.Ellipsis)
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                TextButton(onClick = onSettings) { Text(if (choose) "选择设备" else "连接设置") }
+                if (manual || settings.recentServers.isNotEmpty()) {
+                    TextButton(onClick = onReconnect) { Text(if (manual) "连接" else "立即重试") }
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun QueueSheet(
+    state: SessionState, onLoad: (Int) -> Unit, onSearch: (String) -> Unit,
+    onRefresh: () -> Unit, onReconnect: () -> Unit, onClose: () -> Unit,
 ) {
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Text(
-            text = if (showLyrics) "歌词" else "播放队列",
-            style = MaterialTheme.typography.titleSmall,
-            fontWeight = FontWeight.SemiBold,
-        )
-        Spacer(Modifier.width(8.dp))
-        Text(
-            text = if (showLyrics) {
-                if (lyricCount > 0) "$lyricCount 行" else "暂无"
-            } else {
-                "$queueTotal 首"
-            },
-            style = MaterialTheme.typography.labelSmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
-        Spacer(Modifier.weight(1f))
-        // 始终可切换：歌词是异步就绪的，按钮跟着歌词有无而闪现会让人以为坏了
-        Text(
-            text = if (showLyrics) "看队列" else "看歌词",
-            style = MaterialTheme.typography.labelSmall,
-            color = MaterialTheme.colorScheme.primary,
-            modifier = Modifier
-                .clip(RoundedCornerShape(6.dp))
-                .clickable { onToggle() }
-                .padding(horizontal = 8.dp, vertical = 4.dp),
-        )
+    val queue = state.queue
+    val online = state.connection == Connection.Connected
+    ModalBottomSheet(onDismissRequest = onClose, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)) {
+        Column(Modifier.fillMaxWidth().fillMaxHeight(.9f).padding(horizontal = 16.dp)) {
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Text(if (queue.ready) "队列 · ${queue.total} 首" else "播放队列", Modifier.weight(1f),
+                    style = MaterialTheme.typography.titleLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                IconButton(onClick = if (online) onRefresh else onReconnect) {
+                    Icon(Icons.Default.Refresh, if (online) "刷新队列" else "重新连接")
+                }
+                IconButton(onClick = onClose) { Icon(Icons.Default.Close, "关闭队列") }
+            }
+            val notice = if (!online) "尚未连接" else queue.error
+            if (notice != null) Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(notice, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.error)
+                TextButton(onClick = if (online) onRefresh else onReconnect) { Text(if (online) "重试" else "连接") }
+            }
+            when {
+                queue.total > 0 -> key(state.baseUrl) {
+                    QueueList(queue, onLoad, state.queueSearch, onSearch, Modifier.weight(1f))
+                }
+                notice == null -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                    if (queue.ready) Text("播放队列为空") else CircularProgressIndicator()
+                }
+            }
+        }
     }
 }

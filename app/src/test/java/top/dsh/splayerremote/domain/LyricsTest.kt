@@ -92,4 +92,56 @@ class LyricsTest {
         assertEquals(4, spans.size)
         assertEquals("a", spans[0].text)
     }
+
+    @Test
+    fun `source distinguishes a timed single word from a line`() {
+        val l = line(0, 4_000, "abcd")
+        val word = highlightSpans(l, 2_000, wordTimed = true).single()
+        assertEquals("abcd", word.text)
+        assertEquals(0.5f, word.progress, 0.001f)
+        assertEquals(4, highlightSpans(l, 2_000, wordTimed = false).size)
+    }
+
+    @Test
+    fun `explicit line source overrides synthetic word ranges`() {
+        val l = wordedLine(LyricWord(0, 100, "ab"), LyricWord(100, 4_000, "cd"))
+        assertEquals(highlightSpans(line(0, 4_000, "abcd"), 100),
+            highlightSpans(l, 100, wordTimed = false))
+    }
+
+    @Test
+    fun `unknown source with identical timings or invalid intervals uses sweep`() {
+        val repeated = wordedLine(LyricWord(0, 1_000, "ab"), LyricWord(0, 1_000, "cd"))
+        assertEquals(4, highlightSpans(repeated, 500).size)
+        val invalid = wordedLine(LyricWord(0, 0, "ab"), LyricWord(100, 500, "cd"))
+        assertEquals(4, highlightSpans(invalid, 200, wordTimed = true).size)
+    }
+
+    @Test
+    fun `sweep respects grapheme clusters and preserves line breaks`() {
+        val parts = listOf("你", "👩🏽‍🎤", "e\u0301", "\n", "🇨🇳", "🎵")
+        val spans = highlightSpans(line(0, 4_000, parts.joinToString("")), 1_000)
+        assertEquals(parts, spans.map { it.text })
+        val split = wordedLine(LyricWord(0, 100, "👩🏽‍"), LyricWord(100, 500, "🎤"))
+        assertEquals("👩🏽‍🎤", highlightSpans(split, 200, wordTimed = true).single().text)
+    }
+
+    @Test
+    fun `sweep fills at eighty five percent and holds through the tail`() {
+        val l = line(1_000, 11_000, "abcd")
+        assertTrue(highlightSpans(l, 900).all { it.progress == 0f })
+        assertEquals(0.5f, highlightSpans(l, 5_250).map { it.progress }.average().toFloat(), 0.001f)
+        assertTrue(highlightSpans(l, 9_500).all { it.progress > 0.999f })
+        assertTrue(highlightSpans(l, 11_100).all { it.progress == 1f })
+    }
+
+    @Test
+    fun `missing line end uses next start and still sweeps on the last line`() {
+        val l = line(1_000, 0, "ab")
+        val middle = highlightSpans(l, 1_850, nextStartMs = 3_000)
+        assertEquals(1f, middle[0].progress, 0.001f)
+        assertEquals(0f, middle[1].progress, 0.001f)
+        assertTrue(highlightSpans(l, 1_850).first().progress in 0.01f..0.99f)
+        assertEquals("·", highlightSpans(LyricLine(), 0).single().text)
+    }
 }

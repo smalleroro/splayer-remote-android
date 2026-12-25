@@ -31,7 +31,7 @@ object PlaybackInterpolation {
      * 继续跑只会让进度条慢慢飘走。
      */
     fun estimate(anchor: PositionAnchor, now: Long, durationMs: Long): Long {
-        if (!anchor.playing) return anchor.positionMs
+        if (!anchor.playing) return anchor.positionMs.coerceIn(0L, durationMs.takeIf { it > 0L } ?: Long.MAX_VALUE)
         val elapsed = (now - anchor.atMs).coerceIn(0L, MAX_EXTRAPOLATE_MS)
         val scaled = (elapsed * anchor.speed.coerceAtLeast(0.1f)).toLong()
         val raw = anchor.positionMs + scaled
@@ -41,12 +41,9 @@ object PlaybackInterpolation {
     /**
      * 采样到手时的往返补偿。
      *
-     * 服务端给的 position 是它处理请求那一刻的值，到我们手里已经过了半个 RTT。
-     * 播放中把它补回来，否则歌词会系统性延迟。暂停时不补——位置静止，补了会跳。
+     * 以半个往返时间估算采样时刻，供播放界面与 MediaSession 共同使用。
+     * 仅根据本次网络请求计算，避免把 UI 暂停的时间也当成网络延迟。
      */
-    fun compensateLatency(positionMs: Long, playing: Boolean, requestAt: Long, now: Long): Long {
-        if (!playing) return positionMs
-        val rtt = (now - requestAt).coerceIn(0L, MAX_LATENCY_COMPENSATION_MS)
-        return positionMs + rtt
-    }
+    fun sampleTime(requestAt: Long, receivedAt: Long): Long =
+        receivedAt - ((receivedAt - requestAt).coerceAtLeast(0L) / 2).coerceAtMost(MAX_LATENCY_COMPENSATION_MS)
 }

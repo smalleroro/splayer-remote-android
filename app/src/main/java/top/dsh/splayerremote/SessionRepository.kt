@@ -6,509 +6,402 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
-import top.dsh.splayerremote.data.AppSettings
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import top.dsh.splayerremote.data.HttpSPlayerApi
 import top.dsh.splayerremote.data.LyricLine
 import top.dsh.splayerremote.data.PlaybackStatus
 import top.dsh.splayerremote.data.SPlayerApi
 import top.dsh.splayerremote.data.SPlayerBusinessException
+import top.dsh.splayerremote.data.SPlayerHttpException
 import top.dsh.splayerremote.data.Sample
 import top.dsh.splayerremote.data.ServerDiscovery
 import top.dsh.splayerremote.data.ServerInfo
-import top.dsh.splayerremote.data.SettingsRepository
+import top.dsh.splayerremote.data.SettingsStore
 import top.dsh.splayerremote.data.Track
+import top.dsh.splayerremote.data.isSPlayer
 import top.dsh.splayerremote.domain.Clock
 import top.dsh.splayerremote.domain.MonotonicClock
 import top.dsh.splayerremote.domain.PollPolicy
+import top.dsh.splayerremote.domain.PlaybackInterpolation
 
-/** 连接外观 */
 enum class Connection { Unknown, Connecting, Connected, Failed }
 
-/**
- * 队列的本地视图。
- *
- * 服务端可能有近千首，界面不可能一次全要。这里按 100 首一页按需取，
- * 用 Map 存"下标 → 曲目"，未取到的位置就是 null（界面显示占位）。
- */
-data class QueueState(
-    val total: Int = 0,
-    val currentIndex: Int = -1,
-    val items: Map<Int, Track> = emptyMap(),
-    val loadingPages: Set<Int> = emptySet(),
-) {
-    operator fun get(index: Int): Track? = items[index]
-}
-
-/** 会话对外的完整快照 */
+/** 同一个快照供 UI、媒体会话与通知使用。 */
 data class SessionState(
     val baseUrl: String = SPlayerApi.DEFAULT_BASE_URL,
     val connection: Connection = Connection.Unknown,
     val error: String? = null,
     val discovering: Boolean = false,
+    val discovered: List<String> = emptyList(),
+    val discoveryNote: String? = null,
     val serverInfo: ServerInfo? = null,
+    val latencyMs: Long? = null,
     val track: Track? = null,
-    /** 带采样时刻的状态，供本地插值使用 */
     val status: Sample<PlaybackStatus>? = null,
+    /** 手指松开后保留目标位置，直至指令回读完成；不伪造系统媒体会话的真实采样。 */
+    val pendingSeekMs: Long? = null,
     val speed: Float = 1f,
-    /** 本地音量（拖动时是用户拖到的值，不是服务端回读的旧值） */
     val volume: Float = 1f,
-    /** 当前曲目是否已喜欢（来自 /api/now-playing 的 liked） */
     val liked: Boolean = false,
     val lyrics: List<LyricLine> = emptyList(),
     val lyricsTrackId: String? = null,
+    val lyricsLoading: Boolean = false,
+    val wordTimed: Boolean? = null,
     val queue: QueueState = QueueState(),
-    /** 一次性提示，消费后清空 */
+    val queueSearch: QueueSearchState = QueueSearchState(),
     val message: String? = null,
 )
 
 /**
- * 会话层：**全应用唯一**的 API 客户端与轮询循环。
- *
- * 之前的问题是两个「会话」并存——ViewModel 一个、前台服务一个，
- * 各自轮询同一台服务器，造成重复请求、断连判定不一致、改地址不同步。
- * 现在只有这里发请求，其余角色订阅 [state]：
- *   - UI：把状态翻译成界面
- *   - 前台服务：把状态渲染成通知
- *
- * 生命周期用引用计数：Activity 与 Service 各自 acquire/release，
- * 双方都退出后才真正停轮询。
+ * Activity、前台服务与 MediaSession 回调均在主线程调用。状态的读改写限制在同一调度器；
+ * HTTP 客户端自己切换至 IO。每次连接有独立的子作用域与互斥锁，换机不必等旧请求超时。
  */
 class SessionRepository(
-    context: Context,
+    val settings: SettingsStore,
     private val apiFactory: (String) -> SPlayerApi = { HttpSPlayerApi(it) },
-    private val discovery: suspend () -> String? = { ServerDiscovery.discover() },
+    private val discovery: suspend () -> List<String> = { ServerDiscovery.discover() },
     private val clock: Clock = MonotonicClock,
+    private val scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate),
 ) {
-
-    val settings = SettingsRepository(context)
-
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
-
-    private val _state = MutableStateFlow(
-        SessionState(baseUrl = settings.current.baseUrl)
-    )
+    private val _state = MutableStateFlow(SessionState(baseUrl = settings.current.baseUrl))
     val state: StateFlow<SessionState> = _state.asStateFlow()
-
-    /** 当前客户端；换地址时整体替换，轮询每轮重新读它 */
-    @Volatile
-    private var api: SPlayerApi = apiFactory(settings.current.baseUrl)
-
-    private var pollJob: Job? = null
-    private var settingsJob: Job? = null
-    private var volumeJob: Job? = null
-
-    /** Activity 与 Service 的占用计数 */
     private var acquireCount = 0
-
     private var foreground = true
-
-    private var consecutiveFailures = 0
+    private var pausedSearch: String? = null
+    private var connectRequested = settings.current.autoConnect
+    private var endpoint: Endpoint? = null
     private var lastDiscoveryAt = 0L
-    private var lastError: String? = null
+    private var discoveryJob: Job? = null
 
-    private var queueMetaAt = 0L
-
-    /**
-     * 歌词状态。
-     *
-     * 关键点：只有**真的拿到非空歌词**才记 [lyricsLoadedFor]。
-     * 之前的写法在发起请求前就把曲目记为「已取过」，于是换歌那一刻
-     * `/api/lyrics` 还没准备好、返回空数组，这首歌词就被永久判成"没有"，
-     * 界面上「看歌词」按钮直接消失——这正是切换歌曲后按钮不见的原因。
-     */
-    private var lyricsLoadedFor: String? = null
-
-    /** 最近一次轮询到的曲目 id，用来检测换歌 */
-    private var lyricsTrackId: String? = null
-
-    /** 当前曲目已尝试拉取歌词的次数，避免无歌词的歌被无限重试 */
-    private var lyricsAttempts = 0
-
-    /** 下次允许重试歌词的时刻 */
-    private var lyricsNextAttemptAt = 0L
-
-    /** 用户刚拖过音量，短时间内不接受服务端回读覆盖 */
-    private var volumeLockUntil = 0L
-
-    init {
-        observeSettings()
-        if (settings.current.autoConnect) {
-            _state.update { it.copy(connection = Connection.Connecting) }
-        }
-    }
-
-    // ---------------------------------------------------------------- 生命周期
-
-    /** Activity / Service 进入活跃状态 */
     fun acquire() {
         acquireCount++
-        if (pollJob == null) startPolling()
+        if (acquireCount == 1 && connectRequested) connect(settings.current.baseUrl)
     }
 
-    /** 释放；计数归零才真正停 */
     fun release() {
         acquireCount = (acquireCount - 1).coerceAtLeast(0)
         if (acquireCount == 0) {
-            pollJob?.cancel()
-            pollJob = null
+            disconnect()
+            _state.value = SessionState(baseUrl = settings.current.baseUrl)
         }
     }
 
-    /** 前台状态影响轮询节奏 */
     fun setForeground(value: Boolean) {
+        if (value == foreground) return
         foreground = value
-    }
-
-    private fun startPolling() {
-        pollJob?.cancel()
-        pollJob = scope.launch {
-            while (isActive) {
-                // 每轮重新读 api：自动发现或用户改地址后，下一轮就用新客户端。
-                // 之前把这个引用在循环外捕获，导致发现成功后仍连旧地址。
-                val client = api
-                val ok = refreshOnce(client)
-                val base = settings.current.pollIntervalMs
-
-                if (ok) {
-                    consecutiveFailures = 0
-                    val playing = _state.value.status?.value?.isPlaying == true
-                    delay(PollPolicy.pollDelay(base, playing, foreground))
-                } else {
-                    consecutiveFailures++
-                    if (!PollPolicy.isDisconnected(consecutiveFailures)) {
-                        // 容忍期：保持"连接中"，不弹错误
-                        _state.update {
-                            it.copy(connection = Connection.Connecting, error = null)
-                        }
-                        delay(PollPolicy.retryDelay(base))
-                    } else {
-                        _state.update {
-                            it.copy(connection = Connection.Failed, error = lastError)
-                        }
-                        val now = clock.now()
-                        if (PollPolicy.shouldDiscover(
-                                autoDiscoverEnabled = settings.current.autoDiscover,
-                                consecutiveFailures = consecutiveFailures,
-                                lastDiscoveryAt = lastDiscoveryAt,
-                                now = now,
-                            )
-                        ) {
-                            lastDiscoveryAt = now
-                            runDiscovery(switchToFound = true)
-                        }
-                        delay(PollPolicy.OFFLINE_RETRY_MS)
-                    }
-                }
-            }
-        }
-    }
-
-    // ---------------------------------------------------------------- 设置联动
-
-    private fun observeSettings() {
-        settingsJob?.cancel()
-        settingsJob = scope.launch {
-            settings.settings.collect { next ->
-                val previousBase = _state.value.baseUrl
-                if (next.baseUrl != previousBase) {
-                    switchBaseUrl(next.baseUrl)
-                }
-                // 轮询间隔每轮现读，不需要重启循环
-            }
-        }
-    }
-
-    private fun switchBaseUrl(url: String) {
-        api = apiFactory(url)
-        consecutiveFailures = 0
-        lyricsLoadedFor = null
-        lyricsTrackId = null
-        lyricsAttempts = 0
-        lyricsNextAttemptAt = 0L
-        queueMetaAt = 0L
-        _state.update {
-            it.copy(
-                baseUrl = url,
-                connection = Connection.Connecting,
-                error = null,
-                serverInfo = null,
-                track = null,
-                status = null,
-                liked = false,
-                lyrics = emptyList(),
-                lyricsTrackId = null,
-                queue = QueueState(),
-            )
-        }
-    }
-
-    /** 用户主动改地址（设置页） */
-    fun setBaseUrl(raw: String) {
-        val normalized = SPlayerApi.normalizeBaseUrl(raw)
-        settings.setBaseUrl(normalized)
-    }
-
-    /** 手动重连 */
-    fun reconnect() {
-        consecutiveFailures = 0
-        lastDiscoveryAt = 0L
-        switchBaseUrl(settings.current.baseUrl)
-        if (pollJob == null) startPolling()
-    }
-
-    /** 手动触发一次局域网发现 */
-    fun discover() {
-        scope.launch { runDiscovery(switchToFound = true) }
-    }
-
-    private suspend fun runDiscovery(switchToFound: Boolean) {
-        if (_state.value.discovering) return
-        _state.update { it.copy(discovering = true) }
-        val found = try {
-            discovery()
-        } catch (e: CancellationException) {
+        if (!value) {
+            discoveryJob?.cancel()
+            pausedSearch = _state.value.queueSearch.query.takeIf { it.isNotEmpty() && _state.value.queueSearch.loading }
+            if (pausedSearch != null) endpoint?.queue?.search("")
             _state.update { it.copy(discovering = false) }
-            throw e
-        } catch (e: Exception) {
-            null
-        }
-        if (found == null) {
-            _state.update {
-                it.copy(
-                    discovering = false,
-                    message = "没有在当前网段找到 SPlayer",
-                )
-            }
-            return
-        }
-        _state.update { it.copy(discovering = false) }
-        if (switchToFound && found != settings.current.baseUrl) {
-            // 写回设置会触发 observeSettings → switchBaseUrl，下一轮轮询即生效
-            settings.setBaseUrl(found)
         } else {
-            switchBaseUrl(found)
+            pausedSearch?.let { endpoint?.queue?.search(it) }
+            pausedSearch = null
         }
     }
 
-    // ---------------------------------------------------------------- 轮询
+    private fun disconnect() {
+        discoveryJob?.cancel()
+        pausedSearch = null
+        endpoint?.jobs?.cancel()
+        endpoint = null
+    }
 
-    private suspend fun refreshOnce(client: SPlayerApi): Boolean {
+    private fun connect(url: String) {
+        disconnect()
+        connectRequested = true
+        _state.value = SessionState(baseUrl = url, connection = Connection.Connecting)
+        if (acquireCount == 0) return
+        val next = Endpoint(apiFactory(url))
+        endpoint = next
+        next.jobs.launch { next.poll() }
+    }
+
+    fun setBaseUrl(raw: String) {
+        val url = SPlayerApi.parseBaseUrl(raw) ?: return
+        settings.setBaseUrl(url)
+        reconnect()
+    }
+
+    /** 只读验证，不改变当前目标、最近记录或正在执行的指令。生命周期由设置页负责。 */
+    suspend fun testConnection(raw: String): String {
+        val url = SPlayerApi.parseBaseUrl(raw) ?: return "地址格式不正确"
         return try {
-            val info = client.info()
-            val now = client.nowPlaying()
-            val status = client.status()
-            val fetchedAt = clock.now()
-
-            val track = now.track
-            val trackId = track?.id
-
-            // 换歌：先清掉上一首的歌词，否则会短暂显示别人的词
-            if (trackId != lyricsTrackId) {
-                lyricsTrackId = trackId
-                lyricsLoadedFor = null
-                lyricsAttempts = 0
-                lyricsNextAttemptAt = 0L
-                _state.update { it.copy(lyrics = emptyList(), lyricsTrackId = trackId) }
-            }
-
-            // 歌词：拿到非空结果才算完成；失败或空结果按间隔重试，
-            // 因为换歌瞬间 SPlayer 往往还没把歌词准备好
-            val lyrics = when {
-                trackId == null -> emptyList()
-                lyricsLoadedFor == trackId -> _state.value.lyrics
-                lyricsAttempts >= MAX_LYRICS_ATTEMPTS -> _state.value.lyrics
-                fetchedAt < lyricsNextAttemptAt -> _state.value.lyrics
-                else -> {
-                    lyricsAttempts++
-                    lyricsNextAttemptAt = fetchedAt + LYRICS_RETRY_MS
-                    val fetched = runCatching { client.lyrics().lyric }.getOrNull()
-                    if (!fetched.isNullOrEmpty()) {
-                        lyricsLoadedFor = trackId
-                        fetched
-                    } else {
-                        emptyList()
-                    }
-                }
-            }
-
-            // 队列元信息降频：只取 1 条就能拿到 total 与 currentIndex，很便宜
-            if (fetchedAt - queueMetaAt > QUEUE_META_REFRESH_MS) {
-                queueMetaAt = fetchedAt
-                runCatching { client.queue(offset = 0, limit = 1) }.getOrNull()?.let { meta ->
-                    _state.update {
-                        it.copy(
-                            queue = it.queue.copy(
-                                total = meta.total,
-                                currentIndex = meta.currentIndex,
-                            )
-                        )
-                    }
-                    ensureQueuePageFor(meta.currentIndex)
-                }
-            }
-
-            _state.update { state ->
-                val volume = if (clock.now() < volumeLockUntil) {
-                    state.volume
-                } else {
-                    status.volume
-                }
-                state.copy(
-                    connection = Connection.Connected,
-                    error = null,
-                    serverInfo = info,
-                    track = track,
-                    status = Sample(status, fetchedAt),
-                    speed = now.speed.takeIf { it > 0f } ?: 1f,
-                    volume = volume,
-                    liked = now.liked,
-                    lyrics = lyrics,
-                    lyricsTrackId = trackId,
-                )
-            }
-            true
+            val test = apiFactory(url)
+            val start = clock.now()
+            val info = test.info()
+            if (!info.isSPlayer()) return "此地址不是 SPlayer"
+            test.status()
+            "连接正常 · ${info.name} ${info.version} · 两次请求共 ${clock.now() - start} ms"
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            lastError = describe(e)
-            false
+            "测试失败：${describe(e)}"
+        }
+    }
+
+    fun reconnect() {
+        lastDiscoveryAt = 0L
+        connect(settings.current.baseUrl)
+    }
+
+    fun discover() = findDevice(manual = true)
+
+    private fun findDevice(manual: Boolean) {
+        if (_state.value.discovering) return
+        _state.update { it.copy(discovering = true, discoveryNote = null) }
+        lastDiscoveryAt = clock.now()
+        discoveryJob = scope.launch {
+            val found = try {
+                discovery().mapNotNull { SPlayerApi.parseBaseUrl(it) }.distinct()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                emptyList()
+            }
+            currentCoroutineContext().ensureActive()
+            _state.update { it.copy(discovering = false) }
+            if (!manual && (_state.value.connection != Connection.Failed || !settings.current.autoDiscover)) return@launch
+            // 首次使用可直接接入唯一一台；已配置的电脑断线时，不用另一台偷偷替换。
+            val initial = settings.current.baseUrl == SPlayerApi.DEFAULT_BASE_URL && settings.current.recentServers.isEmpty()
+            if (!manual && initial && found.size == 1) {
+                setBaseUrl(found.single())
+            } else {
+                val note = if (found.isEmpty()) "没有找到 SPlayer，请检查手机与电脑是否在同一局域网" else "找到 ${found.size} 台，点选要连接的设备"
+                _state.update { it.copy(discovered = found, discoveryNote = note) }
+            }
+        }
+    }
+
+    fun ensureQueueLoaded(index: Int) { endpoint?.queue?.load(index) }
+    fun searchQueue(query: String) {
+        pausedSearch = null
+        endpoint?.queue?.search(query)
+    }
+    fun retryQueue() { endpoint?.queue?.refresh(force = true) }
+    fun retryLyrics() { endpoint?.requestLyrics(retry = true) }
+    fun consumeMessage() { _state.update { it.copy(message = null) } }
+
+    fun togglePlayPause() = command { it.togglePlayPause() }
+    fun play() = command { it.play() }
+    fun pause() = command { it.pause() }
+    fun next() = command { it.next() }
+    fun prev() = command { it.prev() }
+    fun stopPlayback() = command { it.stop() }
+    fun toggleLike() = command { it.toggleLike() }
+    fun seekTo(positionMs: Long) { endpoint?.seek(positionMs.coerceAtLeast(0L)) }
+    fun setVolume(volume: Float) { endpoint?.changeVolume(volume.coerceIn(0f, 1f)) }
+
+    private fun command(block: suspend (SPlayerApi) -> Unit) {
+        // 在接收点击的当下绑定目标，排队中的指令永远不会投到后来选择的设备。
+        endpoint?.send(block)
+    }
+
+    private inner class Endpoint(private val client: SPlayerApi) {
+        val jobs = CoroutineScope(scope.coroutineContext + SupervisorJob(scope.coroutineContext[Job]))
+        val queue = QueueBrowser(client, jobs, clock, _state)
+        private val playback = Mutex()
+        private var seekSequence = 0L
+        private var failures = 0
+        private var infoAt: Long? = null
+        private var lyricJob: Job? = null
+        private var lyricAttempts = 0
+        private var nextLyricAt = 0L
+        private var volumeJob: Job? = null
+        private var volumeLockUntil = 0L
+
+        suspend fun poll() {
+            while (jobs.isActive) {
+                // 失败计数也必须在锁内更新，不能让旧轮询的错误把新指令改回离线。
+                val sleep = playback.withLock {
+                    if (!refresh(isPoll = true)) {
+                        if (PollPolicy.isDisconnected(failures)) PollPolicy.OFFLINE_RETRY_MS
+                        else PollPolicy.retryDelay(settings.current.pollIntervalMs)
+                    } else {
+                        PollPolicy.pollDelay(settings.current.pollIntervalMs,
+                            _state.value.status?.value?.isPlaying == true, foreground)
+                    }
+                }
+                // 休眠与发现不持有锁。自动发现只在前台运行，后台保持低频重试。
+                if (foreground && PollPolicy.shouldDiscover(
+                        settings.current.autoDiscover, failures, lastDiscoveryAt, clock.now(),
+                    )
+                ) findDevice(manual = false)
+                delay(sleep)
+            }
+        }
+
+        fun seek(positionMs: Long) {
+            if (_state.value.connection != Connection.Connected) return
+            val sequence = ++seekSequence
+            _state.update { it.copy(pendingSeekMs = positionMs) }
+            send({ it.seek(positionMs) }, sequence)
+        }
+
+        fun send(block: suspend (SPlayerApi) -> Unit, seekId: Long? = null) {
+            jobs.launch {
+                playback.withLock {
+                    // 等待期间如果已经换歌、断线或出现新目标，不能把旧位置发给下一首。
+                    if (seekId != null && seekId != seekSequence) return@withLock
+                    try {
+                        block(client)
+                        currentCoroutineContext().ensureActive()
+                        refresh(isPoll = false)
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        currentCoroutineContext().ensureActive()
+                        // 业务拒绝只提示。传输失败由下一次轮询判定，不重复提交控制请求。
+                        val text = if (e is SPlayerBusinessException) e.message else "操作失败：${describe(e)}"
+                        _state.update { it.copy(message = text) }
+                    } finally {
+                        if (seekId == seekSequence && endpoint === this@Endpoint) {
+                            _state.update { it.copy(pendingSeekMs = null) }
+                        }
+                    }
+                }
+            }
+        }
+
+        /** 仅串行采集播放核心状态。歌词与队列可能耗时，独立加载，绝不阻塞暂停键。 */
+        private suspend fun refresh(isPoll: Boolean): Boolean {
+            try {
+                val cached = _state.value.serverInfo
+                val info = if (cached == null || failures > 0 || clock.now() - (infoAt ?: 0L) >= INFO_TTL_MS) {
+                    client.info().also {
+                        check(it.isSPlayer()) { "此地址不是 SPlayer，请检查端口" }
+                        infoAt = clock.now()
+                    }
+                } else cached
+                val now = client.nowPlaying()
+                val sentAt = clock.now()
+                val status = client.status()
+                currentCoroutineContext().ensureActive()
+                val receivedAt = clock.now()
+                val rtt = (receivedAt - sentAt).coerceAtLeast(0L)
+                val old = _state.value
+                val track = now.track
+                val changed = track?.id != old.track?.id || track?.source != old.track?.source ||
+                    (track?.id.isNullOrBlank() && track?.displayTitle != old.track?.displayTitle)
+                val moved = changed || old.status?.value?.currentIndex != status.currentIndex
+                if (moved) seekSequence++
+                if (changed) {
+                    lyricJob?.cancel()
+                    lyricAttempts = 0
+                    nextLyricAt = 0L
+                }
+                failures = 0
+                _state.value = old.copy(
+                    connection = Connection.Connected, error = null, serverInfo = info, latencyMs = rtt,
+                    track = track, status = Sample(status, PlaybackInterpolation.sampleTime(sentAt, receivedAt)), liked = now.liked,
+                    pendingSeekMs = if (moved) null else old.pendingSeekMs,
+                    speed = now.speed.takeIf { it.isFinite() && it > 0f } ?: 1f,
+                    volume = if (sentAt < volumeLockUntil) old.volume else status.volume.coerceIn(0f, 1f),
+                    lyrics = if (changed) emptyList() else old.lyrics,
+                    wordTimed = if (changed) null else old.wordTimed,
+                    lyricsTrackId = track?.id, lyricsLoading = !changed && old.lyricsLoading,
+                )
+                if (old.connection != Connection.Connected) settings.rememberConnected(old.baseUrl)
+                if (foreground) {
+                    requestLyrics()
+                    queue.refresh()
+                }
+                return true
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                currentCoroutineContext().ensureActive()
+                if (isPoll) {
+                    failures++
+                    val offline = PollPolicy.isDisconnected(failures)
+                    if (offline) seekSequence++
+                    _state.update { it.copy(
+                        // 已经在线时一次丢包不撤掉锁屏控制，也不打断正在拖动的进度条。
+                        connection = if (offline) Connection.Failed else it.connection,
+                        pendingSeekMs = if (offline) null else it.pendingSeekMs,
+                        latencyMs = null, error = if (offline) describe(e) else null,
+                    ) }
+                }
+                return false
+            }
+        }
+
+        fun requestLyrics(retry: Boolean = false) {
+            val state = _state.value
+            val track = state.track ?: return
+            if (state.connection != Connection.Connected || lyricJob?.isActive == true) return
+            if (retry) {
+                lyricAttempts = 0
+                nextLyricAt = 0L
+            }
+            if (state.lyrics.isNotEmpty() || lyricAttempts >= MAX_LYRICS_ATTEMPTS || clock.now() < nextLyricAt) return
+            lyricAttempts++
+            nextLyricAt = clock.now() + LYRICS_RETRY_MS
+            _state.update { it.copy(lyricsLoading = true) }
+            lyricJob = jobs.launch {
+                val result = try {
+                    client.lyrics()
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    null
+                }
+                currentCoroutineContext().ensureActive()
+                // 换歌时歌词服务可能还在返回上一首，不允许据此停止重试。
+                val lines = result?.takeIf { it.trackId.isBlank() || it.trackId == track.id }
+                    ?.lyric.orEmpty().sortedBy { it.startTime }
+                _state.update { it.copy(lyrics = lines, lyricsLoading = false,
+                    wordTimed = if (lines.isEmpty()) null else result?.source?.wordTimed) }
+            }
+        }
+
+        fun changeVolume(value: Float) {
+            volumeLockUntil = clock.now() + VOLUME_LOCK_MS
+            _state.update { it.copy(volume = value) }
+            volumeJob?.cancel()
+            volumeJob = jobs.launch {
+                delay(VOLUME_DEBOUNCE_MS)
+                try {
+                    client.setVolume(value)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    currentCoroutineContext().ensureActive()
+                    _state.update { it.copy(message = "音量未同步，请重试") }
+                }
+            }
         }
     }
 
     private fun describe(e: Exception): String = when (e) {
-        is top.dsh.splayerremote.data.SPlayerHttpException ->
-            "服务端返回 ${e.code}：${e.message}"
+        is java.net.ConnectException -> "电脑未响应，请确认播放器已启动并检查端口"
+        is java.net.SocketTimeoutException -> "连接超时，请检查网络后重试"
+        is java.net.UnknownHostException -> "无法解析主机名，请检查设备地址"
+        is java.net.NoRouteToHostException -> "设备不可达，请确认处于同一局域网"
+        is SPlayerHttpException -> "服务端返回 ${e.code}：${e.message}"
         else -> e.message ?: "无法连接"
     }
 
-    // ---------------------------------------------------------------- 队列分页
-
-    /** 界面滚到某处时按需加载对应页 */
-    fun ensureQueueLoaded(index: Int) {
-        ensureQueuePageFor(index)
-    }
-
-    private fun ensureQueuePageFor(index: Int) {
-        if (index < 0) return
-        val page = index / QUEUE_PAGE_SIZE
-        val queue = _state.value.queue
-        if (page in queue.loadingPages) return
-        if (queue.items.containsKey(index)) return
-
-        _state.update { it.copy(queue = it.queue.copy(loadingPages = it.queue.loadingPages + page)) }
-        scope.launch {
-            try {
-                val resp = api.queue(offset = page * QUEUE_PAGE_SIZE, limit = QUEUE_PAGE_SIZE)
-                _state.update { state ->
-                    val merged = state.queue.items.toMutableMap()
-                    resp.tracks.forEachIndexed { i, t -> merged[resp.offset + i] = t }
-                    state.copy(
-                        queue = state.queue.copy(
-                            total = resp.total,
-                            currentIndex = resp.currentIndex,
-                            items = merged,
-                            loadingPages = state.queue.loadingPages - page,
-                        )
-                    )
-                }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                _state.update {
-                    it.copy(queue = it.queue.copy(loadingPages = it.queue.loadingPages - page))
-                }
-            }
-        }
-    }
-
-    // ---------------------------------------------------------------- 指令
-
-    fun togglePlayPause() = command { it.togglePlayPause() }
-
-    fun next() = command { it.next() }
-
-    fun prev() = command { it.prev() }
-
-    fun stopPlayback() = command { it.stop() }
-
-    /** 喜欢/取消喜欢当前曲目；成功后 command 会立刻回读，liked 随之更新 */
-    fun toggleLike() = command { it.toggleLike() }
-
-    fun seekTo(positionMs: Long) = command { it.seek(positionMs) }
-
-    /**
-     * 音量：先本地生效、合并 150ms 内的连续拖动，再发一次请求。
-     *
-     * 之前每拖动一个像素就发一次 POST，一次拖动上百个请求，
-     * 而轮询又把服务端旧值覆盖回来，滑块会往回跳。
-     */
-    fun setVolume(volume: Float) {
-        val clamped = volume.coerceIn(0f, 1f)
-        volumeLockUntil = clock.now() + VOLUME_LOCK_MS
-        _state.update { it.copy(volume = clamped) }
-
-        volumeJob?.cancel()
-        volumeJob = scope.launch {
-            delay(VOLUME_DEBOUNCE_MS)
-            runCatching { api.setVolume(clamped) }
-        }
-    }
-
-    /**
-     * 指令失败的分层：
-     *  - 业务拒绝（ok:false）：只提示，不动连接状态；
-     *  - 传输失败：不立刻标离线，交给轮询的状态机判定——
-     *    否则一次切歌超时就会把界面闪成"未连接"。
-     */
-    private fun command(block: suspend (SPlayerApi) -> Unit) {
-        scope.launch {
-            try {
-                block(api)
-                // 指令之后立即回读一次，界面更跟手
-                refreshOnce(api)
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: SPlayerBusinessException) {
-                _state.update { it.copy(message = e.message) }
-            } catch (e: Exception) {
-                lastError = describe(e)
-            }
-        }
-    }
-
-    /** 消费一次性提示 */
-    fun consumeMessage() {
-        _state.update { it.copy(message = null) }
-    }
-
     companion object {
-        /** 队列分页大小；与服务端 limit 上限一致（1..100） */
         const val QUEUE_PAGE_SIZE = 100
-
-        /** 队列元信息（total / currentIndex）的刷新间隔 */
-        private const val QUEUE_META_REFRESH_MS = 2_000L
-
-        /** 歌词重试间隔：换歌瞬间服务端常常还没准备好 */
+        private const val INFO_TTL_MS = 60_000L
         private const val LYRICS_RETRY_MS = 700L
-
-        /** 单曲最多重试次数，约 14 秒后放弃 */
         private const val MAX_LYRICS_ATTEMPTS = 20
-
-        /** 音量合并窗口 */
         private const val VOLUME_DEBOUNCE_MS = 150L
-
-        /** 本地音量优先期，避免轮询回读把滑块拽回去 */
         private const val VOLUME_LOCK_MS = 800L
     }
 }
 
-/** 便于 Activity / Service 拿到应用级会话 */
 val Context.session: SessionRepository
     get() = (applicationContext as RemoteApp).session

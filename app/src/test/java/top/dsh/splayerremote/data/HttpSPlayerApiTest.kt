@@ -1,10 +1,22 @@
 package top.dsh.splayerremote.data
 
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.runTest
+import okhttp3.Call
+import okhttp3.EventListener
+import okhttp3.OkHttpClient
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
+import okhttp3.mockwebserver.SocketPolicy
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Before
@@ -33,6 +45,24 @@ class HttpSPlayerApiTest {
     }
 
     private fun api() = HttpSPlayerApi(server.url("/").toString().trimEnd('/'))
+
+    @Test
+    fun `cancelling a pending request cancels the real HTTP call`() = runBlocking {
+        val cancelled = AtomicBoolean()
+        val client = OkHttpClient.Builder().eventListener(object : EventListener() {
+            override fun canceled(call: Call) { cancelled.set(true) }
+        }).build()
+        server.enqueue(MockResponse().setSocketPolicy(SocketPolicy.NO_RESPONSE))
+        val api = HttpSPlayerApi(server.url("/").toString(), client)
+        val job = launch(start = CoroutineStart.UNDISPATCHED) { api.lyrics() }
+        try {
+            assertEquals("/api/lyrics", server.takeRequest(3, TimeUnit.SECONDS)?.path)
+        } finally {
+            job.cancelAndJoin()
+        }
+        assertTrue(cancelled.get())
+        assertEquals(1, server.requestCount)
+    }
 
     @Test
     fun `parses status response`() = runTest {
@@ -75,6 +105,34 @@ class HttpSPlayerApiTest {
         } catch (e: SPlayerBusinessException) {
             assertEquals("曲目不可播放", e.message)
         }
+    }
+
+    @Test
+    fun `non-idempotent command is not replayed on retry-after zero`() = runTest {
+        server.enqueue(MockResponse().setResponseCode(503).addHeader("Retry-After", "0"))
+        server.enqueue(MockResponse().setBody("""{"ok":true}"""))
+
+        try {
+            api().toggleLike()
+            fail("不应重试切换喜欢状态")
+        } catch (e: SPlayerHttpException) {
+            assertEquals(503, e.code)
+        }
+        assertEquals(1, server.requestCount)
+    }
+
+    @Test
+    fun `redirect must not repeat next command`() = runTest {
+        server.enqueue(MockResponse().setResponseCode(307).addHeader("Location", "/elsewhere"))
+        server.enqueue(MockResponse().setBody("""{"ok":true}"""))
+
+        try {
+            api().next()
+            fail("不应重放切歌指令")
+        } catch (e: SPlayerHttpException) {
+            assertEquals(307, e.code)
+        }
+        assertEquals(1, server.requestCount)
     }
 
     @Test
@@ -157,5 +215,62 @@ class HttpSPlayerApiTest {
         )
 
         assertTrue(api().nowPlaying().liked)
+    }
+}
+
+/** 纯输入校验：不启动服务器，也不需要地址实际可解析。 */
+class SPlayerAddressTest {
+    @Test
+    fun `canonical addresses keep protocol and port on repeated normalization`() {
+        val cases = mapOf(
+            "  192.168.1.2  " to "http://192.168.1.2:14558",
+            "HTTP://Desk-Top.LOCAL/" to "http://desk-top.local:14558",
+            "localhost" to "http://localhost:14558",
+            "my-pc:1/" to "http://my-pc:1",
+            "my-pc:80" to "http://my-pc:80",
+            "http://my-pc:443" to "http://my-pc:443",
+            "HTTPS://My-PC/" to "https://my-pc",
+            "https://my-pc:443/" to "https://my-pc:443",
+            "https://my-pc:80" to "https://my-pc:80",
+            "[::1]" to "http://[::1]:14558",
+            "http://[2001:0DB8::1]:65535/" to "http://[2001:db8::1]:65535",
+            "https://[::1]/" to "https://[::1]",
+        )
+        for ((input, expected) in cases) {
+            assertEquals(input, expected, SPlayerApi.parseBaseUrl(input))
+            assertEquals(input, expected, SPlayerApi.normalizeBaseUrl(input))
+            assertEquals(input, expected, SPlayerApi.parseBaseUrl(expected))
+            assertEquals(input, expected, SPlayerApi.normalizeBaseUrl(expected))
+        }
+    }
+
+    @Test
+    fun `invalid user addresses are rejected but corrupt preferences fall back`() {
+        val invalid = listOf(
+            "", "  ", "http://", ":14558", "/", "//host", "http:///host", "http:/host",
+            "ftp://host", "ws://host:14558", "https://http://host", "file:///tmp",
+            "my pc", "my\npc", "a..b", ".host", "-host", "host-", "a_b", "x".repeat(64),
+            "192.168.1", "0.0.0.0.0", "10.0.0.256", "01.2.3.4", "12345", "127.0.0.1.",
+            "::1", "2001:db8::1:80", "[::1", "[127.0.0.1]", "[1::2::3]", "[::g]",
+            "host:", "host:+80", "host:-1", "host:0", "host:65536", "host:9999999999999",
+            "host:abc", "host:80:80", "[::1]:", "https://host: 443",
+            "host/path", "host//", "host/.", "host/../", "host\\path", "host/%2e",
+            "http://user:pass@host", "https://@host", "user@host", "host?", "host/?x=y",
+            "host#", "host/#fragment", "host%2Fname", "http://%68ost",
+        )
+        for (input in invalid) {
+            assertNull(input, SPlayerApi.parseBaseUrl(input))
+            assertEquals(input, SPlayerApi.DEFAULT_BASE_URL, SPlayerApi.normalizeBaseUrl(input))
+        }
+    }
+
+    @Test
+    fun `only SPlayer product names identify a server`() {
+        for (name in listOf("SPlayer", " SPlayer-Next ", "splayer next", "SPLAYER-NEXT")) {
+            assertTrue(name, ServerInfo(name).isSPlayer())
+        }
+        for (name in listOf("", "Player", "NotSPlayer", "SPlayerFake", "SPlayer-Other", "My SPlayer-Next")) {
+            assertFalse(name, ServerInfo(name, version = "SPlayer-Next").isSPlayer())
+        }
     }
 }

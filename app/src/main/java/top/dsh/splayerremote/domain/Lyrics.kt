@@ -3,15 +3,6 @@ package top.dsh.splayerremote.domain
 import top.dsh.splayerremote.data.LyricLine
 
 /**
- * 歌词行定位与高亮进度计算。
- *
- * 全部是纯函数：输入歌词与播放位置，输出"该高亮哪一行""这一行亮到哪里"。
- * 之所以从 UI 里抽出来，是因为这套规则（二分定位、逐字 vs 逐行、
- * 宁可慢不许快的扫过系数）是整个项目最需要回归测试的部分，
- * 而它们不应该依赖 Compose 才能被验证。
- */
-
-/**
  * 找出某一时刻应该高亮哪一行。
  *
  * 返回满足 `startTime <= positionMs` 的最后一行下标；没有则 -1。
@@ -37,51 +28,76 @@ fun lyricIndexAt(lines: List<LyricLine>, positionMs: Long): Int {
 /** 一行里的一段文字及其已亮比例 */
 data class LyricSpan(val text: String, val progress: Float)
 
-/**
- * 逐行歌词的扫过系数。
- *
- * 行内进度先除以它、再摊到每个字上，等于让扫过慢一截：
- * 0.85 表示整行读到 85% 时全部点亮，剩下 15% 当滞后缓冲。
- * 目的是把「演唱不均匀导致的提前亮」变成「略微滞后」——
- * 听众更容易接受慢半拍，而不容易接受抢拍。
- */
+/** 保留逐行歌词的原有节奏：在行时长的 85% 处扫完，末尾留白；不是字级时间。 */
 const val SCAN_LEAD_RATIO = 0.85f
 
-/**
- * 计算当前行的分段高亮。
- *
- * 两种来源两套算法：
- *  - 有字级时间（TTML/QRC/KRC/YRC）：每个词按自己的起止算进度，准确；
- *  - 只有整行时间（LRC/ASS/SRT）：把行内进度摊到每个字上，并乘扫过系数。
- *
- * 返回的进度是 0f..1f，颜色插值交给 UI。这样这段逻辑可以脱离 Compose 测试。
- */
-fun highlightSpans(line: LyricLine, positionMs: Long): List<LyricSpan> {
-    val hasWordTiming = line.words.size > 1 &&
-        line.words.any { it.endTime - it.startTime > 0L }
+// 扩展字素簇：一个表情可能包含代理对、肤色、ZWJ 等多个 UTF-16 单元。
+private val grapheme = Regex("\\X")
 
-    if (hasWordTiming) {
-        return line.words.map { w ->
-            val span = (w.endTime - w.startTime).coerceAtLeast(1L)
-            val p = ((positionMs - w.startTime).toFloat() / span.toFloat()).coerceIn(0f, 1f)
-            LyricSpan(w.word, p)
+internal data class SweepSegment(
+    val start: Int,
+    val endExclusive: Int,
+    val startMs: Double,
+    val endMs: Double,
+) {
+    fun progress(positionMs: Long): Float = when {
+        positionMs <= startMs -> 0f
+        positionMs >= endMs -> 1f
+        else -> ((positionMs - startMs) / (endMs - startMs)).toFloat()
+    }
+}
+
+internal data class LyricSweep(val text: String, val segments: List<SweepSegment>)
+
+/**
+ * 只在换行时准备文字和时间段，绘制帧只需查询 progress。区间偏移与 Compose
+ * 文本布局一样使用 UTF-16。来源未知时，不能把普通 LRC 的单个 word 当成真逐字。
+ */
+internal fun lyricSweep(
+    line: LyricLine,
+    wordTimed: Boolean? = null,
+    nextStartMs: Long? = null,
+): LyricSweep {
+    val raw = line.text
+    val text = raw.ifBlank { "·" }
+    val ranges = grapheme.findAll(text).map { it.range }.toList()
+    val words = line.words.filter { it.word.isNotEmpty() }
+    val first = words.firstOrNull()
+    val hasTiming = wordTimed ?: (first != null && words.any {
+        it.startTime != first.startTime || it.endTime != first.endTime
+    })
+    if (hasTiming && raw.isNotBlank() && words.all { it.endTime > it.startTime }) {
+        var offset = 0
+        val segments = words.map { word ->
+            val start = offset
+            offset += word.word.length
+            SweepSegment(start, offset, word.startTime.toDouble(), word.endTime.toDouble())
+        }
+        // 源数据若把一个字素拆成几个 word，退回整行扫描，避免撕裂表情。
+        if (segments.all { segment -> ranges.binarySearchBy(segment.start) { it.first } >= 0 }) {
+            return LyricSweep(text, segments)
         }
     }
 
-    val full = line.text.ifEmpty { "·" }
-    val span = (line.endTime - line.startTime).coerceAtLeast(1L)
-    val lineP = ((positionMs - line.startTime).toFloat() / span.toFloat()).coerceIn(0f, 1f)
-    val effectiveP = (lineP / SCAN_LEAD_RATIO).coerceIn(0f, 1f)
-    val n = full.length.coerceAtLeast(1)
+    // 部分 LRC 没有结束时间。优先用下一行起点；末行无法推断时给一次短扫过。
+    val start = line.startTime.toDouble()
+    val end = listOfNotNull(line.endTime, nextStartMs)
+        .filter { it > line.startTime }.minOrNull()?.toDouble() ?: (start + 4_000.0)
+    val step = (end - start) * SCAN_LEAD_RATIO / ranges.size
+    return LyricSweep(text, ranges.mapIndexed { i, range ->
+        SweepSegment(range.first, range.last + 1, start + step * i, start + step * (i + 1))
+    })
+}
 
-    return full.mapIndexed { i, ch ->
-        val charStart = i.toFloat() / n
-        val charEnd = (i + 1).toFloat() / n
-        val charP = when {
-            effectiveP <= charStart -> 0f
-            effectiveP >= charEnd -> 1f
-            else -> (effectiveP - charStart) / (charEnd - charStart)
-        }
-        LyricSpan(ch.toString(), charP)
+/** 不依赖排版的文字/进度快照，供非绘制场景和单元测试使用。 */
+fun highlightSpans(
+    line: LyricLine,
+    positionMs: Long,
+    wordTimed: Boolean? = null,
+    nextStartMs: Long? = null,
+): List<LyricSpan> {
+    val sweep = lyricSweep(line, wordTimed, nextStartMs)
+    return sweep.segments.map {
+        LyricSpan(sweep.text.substring(it.start, it.endExclusive), it.progress(positionMs))
     }
 }

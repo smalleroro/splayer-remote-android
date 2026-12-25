@@ -43,27 +43,19 @@ class PlaybackInterpolationTest {
     }
 
     @Test
-    fun `latency compensation only applies while playing`() {
-        assertEquals(
-            10_500L,
-            PlaybackInterpolation.compensateLatency(10_000, playing = true, requestAt = 0, now = 500),
-        )
-        assertEquals(
-            10_000L,
-            PlaybackInterpolation.compensateLatency(10_000, playing = false, requestAt = 0, now = 500),
-        )
+    fun `both consumers anchor at midpoint and compensate only while playing`() {
+        val at = PlaybackInterpolation.sampleTime(1_000, 1_500)
+        assertEquals(1_250L, at)
+        assertEquals(10_500L, PlaybackInterpolation.estimate(anchor(10_000, at, true, 2f), 1_500, 0))
+        assertEquals(10_000L, PlaybackInterpolation.estimate(anchor(10_000, at, false), 1_500, 0))
+        assertEquals(9_000L, PlaybackInterpolation.estimate(anchor(10_000, at, false), 1_500, 9_000))
     }
 
     @Test
     fun `latency compensation is capped`() {
         assertEquals(
-            10_000L + PlaybackInterpolation.MAX_LATENCY_COMPENSATION_MS,
-            PlaybackInterpolation.compensateLatency(
-                10_000,
-                playing = true,
-                requestAt = 0,
-                now = 100_000,
-            ),
+            100_000L - PlaybackInterpolation.MAX_LATENCY_COMPENSATION_MS,
+            PlaybackInterpolation.sampleTime(requestAt = 0, receivedAt = 100_000),
         )
     }
 }

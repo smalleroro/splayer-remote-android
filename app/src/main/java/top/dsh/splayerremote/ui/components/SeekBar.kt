@@ -8,13 +8,13 @@ import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
-import androidx.compose.foundation.gestures.detectHorizontalDragGestures
-import androidx.compose.foundation.gestures.detectTapGestures
-import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
@@ -23,7 +23,14 @@ import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.changedToUp
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.semantics.ProgressBarRangeInfo
+import androidx.compose.ui.semantics.disabled
+import androidx.compose.ui.semantics.progressBarRangeInfo
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.setProgress
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import top.dsh.splayerremote.data.ProgressStyle
@@ -54,73 +61,117 @@ fun SeekBar(
     seed: Int = 0,
     activeColor: Color,
     inactiveColor: Color,
-    touchHeight: Dp = 44.dp,
+    touchHeight: Dp = 48.dp,
+    onSeekCancel: () -> Unit = {},
 ) {
-    val p = progress.coerceIn(0f, 1f)
+    val p = if (progress.isFinite()) progress.coerceIn(0f, 1f) else 0f
+    // 位置逐帧变化，不重启手势；回调始终读取最新的时长和接收者。
+    val start by rememberUpdatedState(onSeekStart)
+    val change by rememberUpdatedState(onSeekChange)
+    val commit by rememberUpdatedState(onSeekCommit)
+    val cancel by rememberUpdatedState(onSeekCancel)
 
-    // 波浪相位：只在播放时前进，暂停时停在原地（摊平动画另外处理）
-    val transition = rememberInfiniteTransition(label = "seek-wave")
-    val t by transition.animateFloat(
-        initialValue = 0f,
-        targetValue = 2f * PI.toFloat(),
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = if (style == ProgressStyle.Wavy) 2600 else 1200, easing = LinearEasing),
-            repeatMode = RepeatMode.Restart,
-        ),
-        label = "seek-wave-phase",
-    )
-    // 暂停后振幅收敛到 0，即「摊平」
-    val amplitude by animateFloatAsState(
-        targetValue = if (animate && style != ProgressStyle.Thin) 1f else 0f,
-        animationSpec = tween(durationMillis = 420),
-        label = "seek-wave-amp",
-    )
+    // 设置页预览不可拖动，但仍需播放波浪。只在波浪可见时保留逐帧动画。
+    val amplitude = if (style == ProgressStyle.Wavy) {
+        animateFloatAsState(
+            targetValue = if (animate) 1f else 0f,
+            animationSpec = tween(durationMillis = 420),
+            label = "seek-wave-amp",
+        )
+    } else null
+    val phase = if (amplitude != null && animate && p > 0f) {
+        rememberInfiniteTransition(label = "seek-wave").animateFloat(
+            initialValue = 0f,
+            targetValue = 2f * PI.toFloat(),
+            animationSpec = infiniteRepeatable(
+                animation = tween(durationMillis = 2600, easing = LinearEasing),
+                repeatMode = RepeatMode.Restart,
+            ),
+            label = "seek-wave-phase",
+        )
+    } else null
 
-    Box(
+    Canvas(
         modifier = modifier
             .fillMaxWidth()
             .height(touchHeight)
-            .pointerInput(enabled, style) {
-                if (!enabled) return@pointerInput
-                detectTapGestures(
-                    onPress = { offset ->
-                        onSeekStart()
-                        onSeekChange((offset.x / size.width.toFloat()).coerceIn(0f, 1f))
-                        tryAwaitRelease()
-                        onSeekCommit()
-                    },
-                )
+            .semantics {
+                progressBarRangeInfo = ProgressBarRangeInfo(p, 0f..1f)
+                if (!enabled) {
+                    disabled()
+                } else {
+                    setProgress { target ->
+                        if (!target.isFinite()) return@setProgress false
+                        val value = target.coerceIn(0f, 1f)
+                        if (value == p) return@setProgress false
+                        start()
+                        change(value)
+                        commit()
+                        true
+                    }
+                }
             }
-            .pointerInput(enabled, style) {
+            .pointerInput(enabled, seed) {
                 if (!enabled) return@pointerInput
-                detectHorizontalDragGestures(
-                    onDragStart = { offset ->
-                        onSeekStart()
-                        onSeekChange((offset.x / size.width.toFloat()).coerceIn(0f, 1f))
-                    },
-                    onHorizontalDrag = { change, _ ->
-                        onSeekChange((change.position.x / size.width.toFloat()).coerceIn(0f, 1f))
-                        change.consume()
-                    },
-                    onDragEnd = { onSeekCommit() },
-                    onDragCancel = { onSeekCommit() },
-                )
+                awaitEachGesture {
+                    val down = awaitFirstDown()
+                    if (size.width <= 0) return@awaitEachGesture
+                    down.consume()
+                    var released = false
+                    var dragging = false
+                    var value = (down.position.x / size.width).coerceIn(0f, 1f)
+                    start()
+                    try {
+                        change(value)
+                        while (true) {
+                            val pointer = awaitPointerEvent().changes.singleOrNull() ?: break
+                            if (pointer.id != down.id || pointer.isConsumed || size.width <= 0) break
+                            // 先区分横拖与纵向滚动，避免滑动页面时误提交。
+                            if (!dragging) {
+                                val delta = pointer.position - down.position
+                                if (abs(delta.y) > viewConfiguration.touchSlop && abs(delta.y) > abs(delta.x)) break
+                                dragging = abs(delta.x) > viewConfiguration.touchSlop
+                            }
+                            val up = pointer.changedToUp()
+                            if (dragging || up) {
+                                val next = (pointer.position.x / size.width).coerceIn(0f, 1f)
+                                if (next != value) {
+                                    value = next
+                                    change(value)
+                                }
+                                pointer.consume()
+                            }
+                            if (up) {
+                                released = true
+                                break
+                            }
+                            // 未锁定方向时，父级可能在 Main 阶段消费了移动事件。
+                            if (!dragging) {
+                                val finalPass = awaitPointerEvent(PointerEventPass.Final)
+                                if (finalPass.changes.any { it.isConsumed }) break
+                            }
+                        }
+                    } finally {
+                        // 包括系统取消、禁用、换歌与组件离开组合；只有正常抬手才提交。
+                        if (released) commit() else cancel()
+                    }
+                }
             },
     ) {
-        Canvas(Modifier.fillMaxWidth().height(touchHeight)) {
-            val cw = size.width
-            val cy = size.height / 2f
-            val played = cw * p
-            val dim = if (enabled) 1f else 0.4f
+        val cw = size.width
+        val cy = size.height / 2f
+        val played = cw * p
+        val dim = if (enabled) 1f else 0.4f
 
-            when (style) {
-                ProgressStyle.Classic -> drawClassic(cw, cy, played, activeColor, inactiveColor, dim)
-                ProgressStyle.Wavy -> drawWavy(cw, cy, played, p, t, amplitude, activeColor, inactiveColor, dim)
-                ProgressStyle.Expressive -> drawExpressive(cw, cy, played, activeColor, inactiveColor, dim)
-                ProgressStyle.Thin -> drawThin(cw, cy, played, activeColor, inactiveColor, dim)
-                ProgressStyle.Segment -> drawSegment(cw, cy, played, activeColor, inactiveColor, dim)
-                ProgressStyle.Waveform -> drawWaveform(cw, cy, played, seed, activeColor, inactiveColor, dim)
-            }
+        when (style) {
+            ProgressStyle.Classic -> drawClassic(cw, cy, played, activeColor, inactiveColor, dim)
+            ProgressStyle.Wavy -> drawWavy(
+                cw, cy, played, p, phase?.value ?: 0f, amplitude?.value ?: 0f, activeColor, inactiveColor, dim,
+            )
+            ProgressStyle.Expressive -> drawExpressive(cw, cy, played, activeColor, inactiveColor, dim)
+            ProgressStyle.Thin -> drawThin(cw, cy, played, activeColor, inactiveColor, dim)
+            ProgressStyle.Segment -> drawSegment(cw, cy, played, activeColor, inactiveColor, dim)
+            ProgressStyle.Waveform -> drawWaveform(cw, cy, played, seed, activeColor, inactiveColor, dim)
         }
     }
 }

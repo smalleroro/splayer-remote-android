@@ -27,20 +27,21 @@ object ServerDiscovery {
     /** 读响应时的上限，防止对面是别的服务时读进大量数据 */
     private const val MAX_RESPONSE_BYTES = 4 * 1024
 
-    /** 探测结果：命中的 http 基址，找不到返回 null */
-    suspend fun discover(port: Int = SPlayerApi.DEFAULT_PORT): String? = withContext(Dispatchers.IO) {
-        val localIp = findLocalIpv4() ?: return@withContext null
+    /** 返回所有匹配的播放器，不用响应先后替用户决定要控制哪台。 */
+    suspend fun discover(): List<String> = withContext(Dispatchers.IO) {
+        val port = SPlayerApi.DEFAULT_PORT
+        val localIp = findLocalIpv4() ?: return@withContext emptyList()
         val prefix = localIp.substringBeforeLast('.')
         val candidates = (1..254).map { "$prefix.$it" }
 
         coroutineScope {
-            candidates.chunked(CONCURRENCY).firstNotNullOfOrNull { batch ->
+            candidates.chunked(CONCURRENCY).flatMap { batch ->
                 batch
                     .map { host ->
                         async(Dispatchers.IO) { if (probe(host, port)) "http://$host:$port" else null }
                     }
                     .awaitAll()
-                    .firstOrNull { it != null }
+                    .filterNotNull()
             }
         }
     }
@@ -57,15 +58,25 @@ object ServerDiscovery {
 
                 // 读前 4KB 就够判断，不把整段响应读进来
                 val buffer = ByteArray(MAX_RESPONSE_BYTES)
-                val read = socket.getInputStream().read(buffer)
-                if (read <= 0) return false
-                val text = String(buffer, 0, read, Charsets.UTF_8)
-                text.contains("SPlayer", ignoreCase = true)
+                val input = socket.getInputStream()
+                var used = 0
+                while (used < buffer.size) {
+                    val read = input.read(buffer, used, buffer.size - used)
+                    if (read <= 0) break
+                    used += read
+                }
+                val text = String(buffer, 0, used, Charsets.UTF_8)
+                val body = text.substringAfter("\r\n\r\n", "")
+                val json = body.substringAfter('{', "").substringBeforeLast('}', "")
+                text.substringBefore("\r\n").contains(" 200 ") && json.isNotBlank() &&
+                    infoJson.decodeFromString(ServerInfo.serializer(), "{$json}").isSPlayer()
             }
         } catch (e: Exception) {
             false
         }
     }
+
+    private val infoJson = kotlinx.serialization.json.Json { ignoreUnknownKeys = true }
 
     /** 取当前 WLAN 的 IPv4 地址，排除回环与虚拟网卡 */
     private fun findLocalIpv4(): String? {

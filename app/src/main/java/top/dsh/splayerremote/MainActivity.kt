@@ -19,10 +19,15 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.activity.SystemBarStyle
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.graphics.Color
 import androidx.core.content.ContextCompat
 import top.dsh.splayerremote.data.ThemeMode
+import top.dsh.splayerremote.data.PlayerStyle
 import top.dsh.splayerremote.ui.RemoteScreen
 import top.dsh.splayerremote.ui.SettingsScreen
 
@@ -50,39 +55,73 @@ class MainActivity : ComponentActivity() {
 
         session = applicationContext.session
 
-        ensureNotificationPermission()
+        if (session.settings.current.persistentNotification) ensureNotificationPermission()
 
         setContent {
             val settings by session.settings.settings.collectAsState()
             val state by session.state.collectAsState()
 
             val darkTheme = isSystemInDarkTheme()
-            val useDark = when (settings.themeMode) {
+            val gold = settings.playerStyle == PlayerStyle.BlackGold
+            val useDark = gold || when (settings.themeMode) {
                 ThemeMode.System -> darkTheme
                 ThemeMode.Dark -> true
                 ThemeMode.Light -> false
             }
             val context = LocalContext.current
-            val colorScheme = when {
+            LaunchedEffect(useDark) {
+                val transparent = android.graphics.Color.TRANSPARENT
+                val bar = if (useDark) SystemBarStyle.dark(transparent) else SystemBarStyle.light(transparent, android.graphics.Color.DKGRAY)
+                enableEdgeToEdge(statusBarStyle = bar, navigationBarStyle = bar)
+            }
+            val colorScheme = remember(context, gold, useDark, settings.oledBlack) { when {
+                gold -> darkColorScheme(
+                    primary = Color(0xFFEBC679), onPrimary = Color(0xFF342500),
+                    primaryContainer = Color(0xFF503D18), onPrimaryContainer = Color(0xFFFFE1A5),
+                    secondary = Color(0xFFD8C4A0), onSecondary = Color(0xFF382F1F),
+                    secondaryContainer = Color(0xFF373022), onSecondaryContainer = Color(0xFFF6E3BD),
+                    tertiaryContainer = Color(0xFF4C3226), onTertiaryContainer = Color(0xFFFFDBCB),
+                    background = Color.Black, surface = Color.Black,
+                    surfaceContainerLowest = Color.Black, surfaceContainerLow = Color(0xFF100F0D),
+                    surfaceContainer = Color(0xFF181612), surfaceContainerHigh = Color(0xFF24211B),
+                    surfaceContainerHighest = Color(0xFF302C26), surfaceVariant = Color(0xFF342E26),
+                    onSurface = Color(0xFFF5EFE5), onSurfaceVariant = Color(0xFFD2C7B5),
+                )
+                useDark && settings.oledBlack -> darkColorScheme(
+                    background = Color.Black,
+                    surface = Color.Black,
+                    surfaceVariant = Color(0xFF151515),
+                )
                 Build.VERSION.SDK_INT >= Build.VERSION_CODES.S -> {
                     if (useDark) dynamicDarkColorScheme(context) else dynamicLightColorScheme(context)
                 }
                 useDark -> darkColorScheme()
                 else -> lightColorScheme()
-            }
+            } }
 
-            var showSettings by remember { mutableStateOf(false) }
+            var showSettings by rememberSaveable { mutableStateOf(false) }
 
             MaterialTheme(colorScheme = colorScheme) {
                 Surface {
                     if (showSettings) {
                         SettingsScreen(
                             settings = settings,
-                            onUpdate = { transform -> session.settings.update(transform) },
+                            onUpdate = { transform ->
+                                val previous = session.settings.current.persistentNotification
+                                session.settings.update(transform)
+                                val enabled = session.settings.current.persistentNotification
+                                if (enabled && !previous) {
+                                    ensureNotificationPermission()
+                                } else if (!enabled && previous) {
+                                    RemoteService.stop(this)
+                                    serviceRunning = false
+                                }
+                            },
                             onApplyBaseUrl = { session.setBaseUrl(it) },
                             onBack = { showSettings = false },
                             onDiscover = { session.discover() },
-                            isDiscovering = state.discovering,
+                            session = state,
+                            onTest = session::testConnection,
                             serviceRunning = serviceRunning,
                             onStopService = {
                                 RemoteService.stop(this)
@@ -106,6 +145,10 @@ class MainActivity : ComponentActivity() {
                             onVolumeChange = { session.setVolume(it) },
                             onSeek = { session.seekTo(it) },
                             onLoadQueueIndex = { session.ensureQueueLoaded(it) },
+                            onSearchQueue = { session.searchQueue(it) },
+                            onRetryQueue = session::retryQueue,
+                            onRetryLyrics = session::retryLyrics,
+                            onToggleTranslation = { session.settings.update { it.copy(showTranslation = !it.showTranslation) } },
                             onConsumeMessage = { session.consumeMessage() },
                         )
                     }
@@ -118,6 +161,13 @@ class MainActivity : ComponentActivity() {
         super.onStart()
         session.setForeground(true)
         session.acquire()
+        // Activity 回到前台时把服务状态与持久化设置重新对齐；
+        // 这也覆盖了服务被系统回收或设置页刚切回开启的情况。
+        if (session.settings.current.persistentNotification) {
+            startServiceIfEnabled()
+        } else {
+            serviceRunning = false
+        }
     }
 
     override fun onStop() {

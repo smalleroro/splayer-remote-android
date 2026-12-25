@@ -13,13 +13,15 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material3.Button
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Slider
@@ -27,6 +29,8 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -34,10 +38,16 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import top.dsh.splayerremote.data.AppSettings
+import top.dsh.splayerremote.Connection
+import top.dsh.splayerremote.SessionState
+import top.dsh.splayerremote.data.PlayerStyle
+import top.dsh.splayerremote.data.SPlayerApi
 import top.dsh.splayerremote.data.CoverSize
 import top.dsh.splayerremote.data.LyricFontSize
 import top.dsh.splayerremote.data.ProgressStyle
@@ -62,7 +72,8 @@ fun SettingsScreen(
     onApplyBaseUrl: (String) -> Unit,
     onBack: () -> Unit,
     onDiscover: () -> Unit,
-    isDiscovering: Boolean,
+    session: SessionState,
+    onTest: suspend (String) -> String,
     serviceRunning: Boolean,
     onStopService: () -> Unit,
     notificationPermissionGranted: Boolean,
@@ -74,8 +85,7 @@ fun SettingsScreen(
         modifier = Modifier
             .fillMaxSize()
             .background(MaterialTheme.colorScheme.background)
-            .statusBarsPadding()
-            .navigationBarsPadding(),
+            .safeDrawingPadding().imePadding(),
     ) {
         Row(
             modifier = Modifier
@@ -102,7 +112,7 @@ fun SettingsScreen(
         ) {
             if (!notificationPermissionGranted) {
                 NoticeCard(
-                    text = "通知权限未授予：常驻控制不可见，锁屏也无法操作。" +
+                    text = "通知权限未授予：普通常驻通知可能不可见；媒体控制是否显示还取决于系统与厂商锁屏策略。" +
                         "可在系统设置 → 应用 → SPlayer 遥控 → 通知 中开启。",
                 )
             }
@@ -112,14 +122,36 @@ fun SettingsScreen(
             ServerField(
                 current = settings.baseUrl,
                 onApply = onApplyBaseUrl,
+                onTest = onTest,
             )
 
+            Text(when (session.connection) {
+                Connection.Unknown -> "尚未连接"
+                Connection.Connecting -> "正在连接 ${session.baseUrl}"
+                Connection.Connected -> "已连接 ${session.baseUrl}" +
+                    (session.latencyMs?.let { " · $it ms" } ?: " · 正在重试")
+                Connection.Failed -> "${session.error ?: "未连接"} · 正在重连"
+            }, color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
+
             ActionRow(
-                title = "自动发现",
-                subtitle = if (isDiscovering) "正在扫描局域网…" else "在当前网段搜索 SPlayer",
+                title = "查找局域网设备",
+                subtitle = if (session.discovering) "正在查找…" else session.discoveryNote ?: "仅在可信网络中使用，默认端口 14558",
                 onClick = onDiscover,
-                enabled = !isDiscovering,
+                enabled = !session.discovering,
             )
+            session.discovered.forEach { url ->
+                ActionRow(url, if (url == session.baseUrl) "当前地址 · 重新连接" else "连接此设备", { onApplyBaseUrl(url) })
+            }
+            val recent = settings.recentServers - session.discovered.toSet()
+            if (recent.isNotEmpty()) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("最近连接", Modifier.weight(1f), style = MaterialTheme.typography.titleSmall)
+                    TextButton(onClick = { onUpdate { it.copy(recentServers = emptyList()) } }) { Text("清除记录") }
+                }
+                recent.forEach { url ->
+                    ActionRow(url, if (url == session.baseUrl) "当前地址 · 重新连接" else "切换到这台电脑", { onApplyBaseUrl(url) })
+                }
+            }
 
             SwitchRow(
                 title = "启动时自动连接",
@@ -130,7 +162,7 @@ fun SettingsScreen(
 
             SwitchRow(
                 title = "找不到时自动扫描",
-                subtitle = "连续连不上时，每 30 秒扫一次局域网",
+                subtitle = "仅在前台断线时查找，间隔至少 30 秒；多台设备由你选择",
                 checked = settings.autoDiscover,
                 onCheckedChange = { v -> onUpdate { it.copy(autoDiscover = v) } },
             )
@@ -163,15 +195,31 @@ fun SettingsScreen(
             SectionTitle("外观")
 
             OptionRow(
-                title = "主题",
-                options = listOf(
-                    ThemeMode.System to "跟随系统",
-                    ThemeMode.Dark to "深色",
-                    ThemeMode.Light to "浅色",
-                ),
-                selected = settings.themeMode,
-                onSelect = { v -> onUpdate { it.copy(themeMode = v) } },
+                title = "播放器风格",
+                options = listOf(PlayerStyle.Material to "Material You", PlayerStyle.Artwork to "封面氛围",
+                    PlayerStyle.BlackGold to "OLED 黑金"),
+                selected = settings.playerStyle,
+                onSelect = { v -> onUpdate { it.copy(playerStyle = v) } },
             )
+            if (settings.playerStyle != PlayerStyle.BlackGold) {
+                OptionRow(
+                    title = "主题",
+                    options = listOf(
+                        ThemeMode.System to "跟随系统",
+                        ThemeMode.Dark to "深色",
+                        ThemeMode.Light to "浅色",
+                    ),
+                    selected = settings.themeMode,
+                    onSelect = { v -> onUpdate { it.copy(themeMode = v) } },
+                )
+
+                SwitchRow(
+                    title = "OLED 纯黑",
+                    subtitle = "深色主题使用纯黑背景，优先于封面氛围渐变",
+                    checked = settings.oledBlack,
+                    onCheckedChange = { v -> onUpdate { it.copy(oledBlack = v) } },
+                )
+            }
 
             OptionRow(
                 title = "封面尺寸",
@@ -290,29 +338,44 @@ private fun NoticeCard(text: String) {
 }
 
 @Composable
-private fun ServerField(current: String, onApply: (String) -> Unit) {
-    var text by remember(current) { mutableStateOf(current) }
-
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(bottom = 8.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        OutlinedTextField(
-            value = text,
-            onValueChange = { text = it },
-            modifier = Modifier.weight(1f),
-            label = { Text("SPlayer 地址", style = MaterialTheme.typography.labelSmall) },
-            placeholder = { Text("192.168.1.100:14558") },
-            singleLine = true,
-            textStyle = MaterialTheme.typography.bodySmall,
-            shape = RoundedCornerShape(10.dp),
-        )
-        Spacer(Modifier.width(8.dp))
-        TextButton(onClick = { onApply(text) }) {
-            Text("应用", style = MaterialTheme.typography.labelMedium)
+private fun ServerField(current: String, onApply: (String) -> Unit, onTest: suspend (String) -> String) {
+    var text by rememberSaveable(current) { mutableStateOf(current) }
+    val normalized = remember(text) { SPlayerApi.parseBaseUrl(text) }
+    val focus = LocalFocusManager.current
+    var testing by remember(text, current) { mutableStateOf(false) }
+    var result by remember(text, current) { mutableStateOf<String?>(null) }
+    LaunchedEffect(text, current, testing) {
+        if (testing && normalized != null) {
+            result = onTest(normalized)
+            testing = false
         }
+    }
+    OutlinedTextField(
+        value = text,
+        onValueChange = { text = it },
+        modifier = Modifier.fillMaxWidth(),
+        label = { Text("SPlayer 地址") },
+        placeholder = { Text("192.168.1.100:14558") },
+        isError = normalized == null,
+        supportingText = { Text(normalized ?: "输入 IP 或主机名，可加端口；不要包含路径或账号") },
+        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
+        singleLine = true,
+        shape = RoundedCornerShape(14.dp),
+    )
+    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+        TextButton(onClick = { focus.clearFocus(); result = null; testing = true }, enabled = !testing && normalized != null) {
+            Text(if (testing) "测试中…" else "测试连接")
+        }
+        Spacer(Modifier.width(8.dp))
+        Button(onClick = {
+            focus.clearFocus()
+            testing = false
+            result = null
+            normalized?.let { text = it; onApply(it) }
+        }, enabled = normalized != null) { Text("连接") }
+    }
+    result?.let {
+        Text(it, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.padding(bottom = 8.dp))
     }
 }
 

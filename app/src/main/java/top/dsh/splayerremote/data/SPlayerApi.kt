@@ -1,17 +1,21 @@
 package top.dsh.splayerremote.data
 
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.withContext
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.serialization.DeserializationStrategy
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import okhttp3.Call
+import okhttp3.Callback
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
-import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.RequestBody
+import okhttp3.Response
+import okio.BufferedSink
 import java.io.IOException
 import java.util.concurrent.TimeUnit
 
@@ -49,18 +53,58 @@ interface SPlayerApi {
         /** 端口，供自动发现复用 */
         const val DEFAULT_PORT = 14558
 
-        /** 多播 DNS 之外最简单的方式：让用户填 IP，这里只负责规范化前缀 */
-        fun normalizeBaseUrl(raw: String): String {
-            val trimmed = raw.trim()
-            if (trimmed.isEmpty()) return DEFAULT_BASE_URL
-            val withScheme = if (trimmed.startsWith("http://") || trimmed.startsWith("https://")) {
-                trimmed
-            } else {
-                "http://$trimmed"
+        // 先检查原始输入：HttpUrl 本身会容忍反斜杠、空端口，并折叠 /./ 和 /../。
+        private val baseUrlPattern = Regex(
+            """(?:(https?)://)?(\[[0-9a-f:.]+\]|[a-z0-9.-]+)(?::([0-9]+))?/?""",
+        )
+        private val hostLabel = Regex("""[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?""")
+
+        /** 校验手动输入的服务器地址；无效时不应保存或尝试连接。 */
+        fun parseBaseUrl(raw: String): String? {
+            val match = baseUrlPattern.matchEntire(raw.trim().lowercase()) ?: return null
+            val (protocol, host, port) = match.destructured
+            val scheme = protocol.ifEmpty { "http" }
+            val portSuffix = when {
+                port.isNotEmpty() -> {
+                    val number = port.toIntOrNull()?.takeIf { it in 1..65535 } ?: return null
+                    ":$number"
+                }
+                scheme == "http" -> ":$DEFAULT_PORT"
+                else -> ""
             }
-            return withScheme.trimEnd('/')
+            // 交给实际发请求的解析器验证 IPv6、规范化主机名；不做 DNS 查询。
+            val url = "$scheme://$host$portSuffix".toHttpUrlOrNull() ?: return null
+            val canonicalHost = when {
+                ':' in url.host -> "[${url.host}]"
+                isValidHost(url.host) -> url.host
+                else -> return null
+            }
+            // HttpUrl.toString() 会省略显式的 :80，再次读取时就会误补 :14558。
+            return "$scheme://$canonicalHost$portSuffix"
         }
+
+        private fun isValidHost(host: String): Boolean {
+            if (host.length > 253) return false
+            val labels = host.split('.')
+            if (host.all { it in '0'..'9' || it == '.' }) {
+                // 拒绝短写、前导零以及超出范围的 IPv4，避免被解释成另一台设备。
+                return labels.size == 4 && labels.all { part ->
+                    val octet = part.toIntOrNull() ?: return false
+                    octet in 0..255 && octet.toString() == part
+                }
+            }
+            return labels.all(hostLabel::matches)
+        }
+
+        /** 读取旧偏好时容错；手动提交地址应使用 parseBaseUrl。 */
+        fun normalizeBaseUrl(raw: String): String = parseBaseUrl(raw) ?: DEFAULT_BASE_URL
     }
+}
+
+/** 只认 /api/info 的产品名，不对整个响应做子串匹配。 */
+fun ServerInfo.isSPlayer(): Boolean = when (name.trim().lowercase()) {
+    "splayer", "splayer-next", "splayer next" -> true
+    else -> false
 }
 
 /** HTTP 层拿到非 2xx */
@@ -93,41 +137,68 @@ class HttpSPlayerApi(
     private fun url(path: String): String = baseUrl.trimEnd('/') + path
 
     private suspend fun <T> get(path: String, deserializer: DeserializationStrategy<T>): T =
-        withContext(Dispatchers.IO) {
-            execute(Request.Builder().url(url(path)).get().build(), deserializer)
-        }
+        execute(Request.Builder().url(url(path)).get().build(), deserializer)
 
     private suspend fun post(
         path: String,
         body: JsonObject?,
         deserializer: DeserializationStrategy<OkResponse>,
-    ): OkResponse = withContext(Dispatchers.IO) {
-        val payload = (body ?: buildJsonObject { }).toString()
+    ): OkResponse {
+        val payload = (body ?: buildJsonObject { }).toString().toByteArray()
         val request = Request.Builder()
             .url(url(path))
-            .post(payload.toRequestBody(JSON_MEDIA))
+            .post(object : RequestBody() {
+                // 切歌和喜欢不可重放；即使收到 307/308 或带 Retry-After: 0 的 503 也只发一次。
+                override fun isOneShot() = true
+                override fun contentType() = JSON_MEDIA
+                override fun contentLength() = payload.size.toLong()
+                override fun writeTo(sink: BufferedSink) { sink.write(payload) }
+            })
             .build()
         val result = execute(request, deserializer)
         // 200 也可能带 {"ok":false}，之前完全没检查，指令静默失败还当成功
         if (!result.ok) {
             throw SPlayerBusinessException(result.error ?: "服务端拒绝了该操作")
         }
-        result
+        return result
     }
 
-    private fun <T> execute(request: Request, deserializer: DeserializationStrategy<T>): T {
-        client.newCall(request).execute().use { response ->
-            val text = response.body?.string().orEmpty()
-            if (!response.isSuccessful) {
-                val message = runCatching {
-                    json.parseToJsonElement(text).let { element ->
-                        (element as? JsonObject)?.get("error")?.jsonPrimitive?.content
+    /** 切换设备、离开页面时释放正在等待的连接。已经送达的指令不能撤回，也不重放。 */
+    private suspend fun <T> execute(request: Request, deserializer: DeserializationStrategy<T>): T =
+        suspendCancellableCoroutine { continuation ->
+            val call = client.newCall(request)
+            continuation.invokeOnCancellation { call.cancel() }
+            call.enqueue(object : Callback {
+                override fun onFailure(call: Call, e: IOException) {
+                    continuation.resumeWith(Result.failure(e))
+                }
+
+                override fun onResponse(call: Call, response: Response) {
+                    // 留在 OkHttp 工作线程读取和解析，关闭响应后再恢复主线程会话。
+                    val result = try {
+                        response.use {
+                            if (!continuation.isActive) return
+                            Result.success(decode(it, deserializer))
+                        }
+                    } catch (e: Exception) {
+                        Result.failure(e)
                     }
-                }.getOrNull()
-                throw SPlayerHttpException(response.code, message ?: "HTTP ${response.code}")
-            }
-            return json.decodeFromString(deserializer, text)
+                    continuation.resumeWith(result)
+                }
+            })
         }
+
+    private fun <T> decode(response: Response, deserializer: DeserializationStrategy<T>): T {
+        val text = response.body?.string().orEmpty()
+        if (!response.isSuccessful) {
+            val message = runCatching {
+                json.parseToJsonElement(text).let { element ->
+                    (element as? JsonObject)?.get("error")?.jsonPrimitive?.content
+                }
+            }.getOrNull()
+            throw SPlayerHttpException(response.code, message ?: "HTTP ${response.code}")
+        }
+        return json.decodeFromString(deserializer, text)
     }
 
     // ---------------------------------------------------------------- 查询
@@ -181,6 +252,7 @@ class HttpSPlayerApi(
 
         private val defaultClient: OkHttpClient by lazy {
             OkHttpClient.Builder()
+                .callTimeout(8, TimeUnit.SECONDS)
                 .connectTimeout(3, TimeUnit.SECONDS)
                 .readTimeout(5, TimeUnit.SECONDS)
                 .writeTimeout(5, TimeUnit.SECONDS)

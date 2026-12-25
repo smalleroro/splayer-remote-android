@@ -1,6 +1,7 @@
 package top.dsh.splayerremote
 
 import android.app.Application
+import top.dsh.splayerremote.data.SettingsRepository
 
 /**
  * 应用级容器。
@@ -19,6 +20,7 @@ class RemoteApp : Application() {
 
     override fun onCreate() {
         super.onCreate()
-        session = SessionRepository(applicationContext)
+        // 系统单独恢复常驻服务时没有 Activity；等 onStart 再做前台独有的工作。
+        session = SessionRepository(SettingsRepository(applicationContext)).apply { setForeground(false) }
     }
 }
